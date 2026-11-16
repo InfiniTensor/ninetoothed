@@ -13,6 +13,7 @@ NineToothed Documentation
    installation
    basics
    named_layout
+   named_contract
    bangc
    ascendc
    build

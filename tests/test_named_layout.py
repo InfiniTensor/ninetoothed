@@ -231,6 +231,82 @@ def test_named_axes_conflicts_are_rejected_before_codegen():
         Compiler().compile(request(mismatch))
 
 
+@pytest.mark.parametrize("field", ("coordinates", "mask", "extent_component"))
+def test_named_projection_rejects_consistently_changed_physical_access(field):
+    from ninetoothed.ir import IndexExpr
+
+    def layout(x, out):
+        return x.axes("n").tile((32,)), out.axes("n").tile((32,))
+
+    def copy_tile(x, out):
+        out = x  # noqa: F841
+
+    tensors = (nt.Tensor(1, dtype="float32"), nt.Tensor(1, dtype="float32"))
+
+    if field == "extent_component":
+        tensors = tuple(
+            nt.Tensor(shape=(nt.Symbol("N") + 1,), dtype="float32") for _ in range(2)
+        )
+
+    module = Compiler().frontend(
+        CompileRequest(
+            arrangement=layout,
+            application=copy_tile,
+            tensors=tensors,
+        )
+    )
+    spec = module.tensors[0]
+    access = spec.layout.value_accesses[0]
+    changed = replace(access, predicate=IndexExpr.parse(True))
+
+    if field == "extent_component":
+        changed = replace(
+            access,
+            predicate=IndexExpr.parse(f"({access.predicate.render()}) & (N > 0)"),
+        )
+
+    if field == "coordinates":
+        changed = replace(
+            access,
+            source_indices=(
+                IndexExpr.parse(f"({access.source_indices[0].render()}) + 1"),
+                *access.source_indices[1:],
+            ),
+            linear_index=IndexExpr.parse(
+                f"({access.linear_index.render()}) + ({spec.attrs['source_strides'][0]})"
+            ),
+        )
+
+    templates = tuple(
+        dict(item)
+        | {
+            "offsets": tuple(value.render() for value in changed.source_indices),
+            "linear_offset": changed.linear_index.render(),
+            "mask": changed.predicate.render(),
+        }
+        for item in spec.attrs["access_templates"]
+    )
+    spec = replace(
+        spec,
+        layout=replace(spec.layout, value_accesses=(changed,)),
+        attrs=dict(spec.attrs) | {"access_templates": templates},
+    )
+    first = module.program.inputs[0]
+    first = replace(
+        first, type=replace(first.type, attrs=dict(first.type.attrs) | dict(spec.attrs))
+    )
+    module = replace(
+        module,
+        tensors=(spec, *module.tensors[1:]),
+        program=replace(module.program, inputs=(first, *module.program.inputs[1:])),
+    )
+
+    with pytest.raises(
+        LoweringError, match="Named.*(source coordinates|validity mask)"
+    ):
+        verify_module(module)
+
+
 def test_named_contract_survives_freeze_specialization_and_cache_identity():
     from ninetoothed.compiler.specialization import specialize_module
     from ninetoothed.ir.ssa import VerificationError

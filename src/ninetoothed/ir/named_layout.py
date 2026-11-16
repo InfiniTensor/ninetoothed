@@ -174,6 +174,10 @@ def verify_named_layout(module):
 
     _verify_program(module.program, contract, value_axes)
 
+    from ninetoothed.ir.named_projection import verify_projection
+
+    verify_projection(module)
+
 
 def _verify_program(program, contract, value_axes):
     output = contract["output"]
