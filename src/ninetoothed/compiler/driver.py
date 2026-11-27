@@ -29,6 +29,7 @@ from ninetoothed.targets import (
 from .specialization import (
     scheduled_meta_defaults,
     specialize_module,
+    specialize_tensor_specs,
 )
 
 
@@ -313,6 +314,10 @@ def _compile_kernel(request: CompileRequest, *, module: FrontendModule) -> Compi
             module, values=specialization_values, dtypes=request.tensor_dtypes
         )
         specs, program = module.tensors, module.program
+    else:
+        # Fold structurally redundant shape arithmetic in every layout before
+        # backend emission; this is an identity rewrite for positive extents.
+        specs = specialize_tensor_specs(module.tensors, {})
 
     meta_defaults = module.meta_defaults
 

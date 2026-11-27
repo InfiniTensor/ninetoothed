@@ -37,7 +37,7 @@ def specialize_tensor_specs(
 def _specialize_layout(value, values):
     """Substitute layout expressions without rewriting axis identities."""
     if isinstance(value, IndexExpr):
-        result = _substitute_index_expr(value, values)
+        result = _simplify_index_expr(_substitute_index_expr(value, values))
 
         return IndexExpr.parse(_evaluate_constant_expression(result.render()))
 
@@ -54,6 +54,78 @@ def _specialize_layout(value, values):
         )
 
     return value
+
+
+def _constant(expr, value):
+    return expr.op == "constant" and expr.value == value
+
+
+def _simplify_index_expr(expression):
+    """Fold shape expressions that are identities for every legal extent.
+
+    Arrangement layouts express ``ceil(n / n)`` as ``(n - 1) // n + 1``, and
+    flattening a full tile expresses ``n - (n - 1)`` as a subtraction.  Both
+    are integers for positive extents, but leaving them expanded emits an
+    integer division in every generated address expression.  Fold only these
+    exact identities so no runtime-dependent arithmetic is changed.
+    """
+    expression = replace(
+        expression,
+        operands=tuple(_simplify_index_expr(item) for item in expression.operands),
+    )
+    operands = expression.operands
+
+    if expression.op == "sub":
+        if len(operands) == 2:
+            left, right = operands
+
+            if left == right:
+                return IndexExpr(op="constant", value=0)
+
+            if (
+                right.op == "sub"
+                and len(right.operands) == 2
+                and right.operands[0] == left
+                and _constant(right.operands[1], 1)
+            ):
+                return IndexExpr(op="constant", value=1)
+
+    if expression.op in {"floordiv", "mod"} and len(operands) == 2:
+        numerator, denominator = operands
+
+        if _constant(denominator, 1):
+            return numerator if expression.op == "floordiv" else IndexExpr(op="constant", value=0)
+
+        if expression.op != "floordiv":
+            return expression
+
+        if (
+            numerator.op == "sub"
+            and len(numerator.operands) == 2
+            and numerator.operands[0] == denominator
+            and _constant(numerator.operands[1], 1)
+            and denominator.op == "symbol"
+        ):
+            return IndexExpr(op="constant", value=0)
+
+    if expression.op in {"add", "mul"} and len(operands) == 2:
+        left, right = operands
+
+        if expression.op == "add":
+            if _constant(left, 0):
+                return right
+            if _constant(right, 0):
+                return left
+
+        if expression.op == "mul":
+            if _constant(left, 0) or _constant(right, 0):
+                return IndexExpr(op="constant", value=0)
+            if _constant(left, 1):
+                return right
+            if _constant(right, 1):
+                return left
+
+    return expression
 
 
 def _substitute_index_expr(expression, values):
@@ -74,11 +146,23 @@ def _specialize_tensor_attrs(spec, values):
 
 
 def _specialize_contract_attrs(attributes, values, parameter):
+    def simplify(value):
+        if isinstance(value, str):
+            try:
+                return _simplify_index_expr(IndexExpr.parse(value)).render()
+            except (SyntaxError, TypeError, ValueError):
+                return value
+        if isinstance(value, tuple):
+            return tuple(simplify(item) for item in value)
+        if isinstance(value, dict):
+            return {key: simplify(item) for key, item in value.items()}
+        return value
+
     attrs = {
         key: item
         if (key.startswith("jagged_") and key.endswith("_param"))
         or key in {"source_name", "layout_operations", "custom_tiling", "named_layout"}
-        else _specialize_value(item, values)
+        else simplify(_specialize_value(item, values))
         for key, item in attributes.items()
     }
 
@@ -264,8 +348,11 @@ def specialize_schedule_tiles(kernel: Kernel) -> Kernel:
         }
     )
 
+    # Even with no bound meta values, run the tensor specs through
+    # specialization so that structurally redundant shape arithmetic (for
+    # example ``(n - 1) // n``) is folded before backend emission.
     if not values:
-        return kernel
+        return replace(kernel, tensors=specialize_tensor_specs(kernel.tensors, {}))
 
     # A fixed logical tile cannot be overwritten by an optimization candidate.
     if not layout_owned:
