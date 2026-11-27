@@ -1111,6 +1111,148 @@ def _expression_symbols(expression: str) -> set[str]:
     return set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", expression))
 
 
+def _strip_outer_parens(expression: str) -> str:
+    expression = expression.strip()
+
+    while expression.startswith("(") and expression.endswith(")"):
+        depth = 0
+
+        for position, char in enumerate(expression):
+            if char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+                if depth == 0 and position != len(expression) - 1:
+                    return expression
+
+        expression = expression[1:-1].strip()
+
+    return expression
+
+
+def _split_conjunction(expression: str) -> list[str]:
+    """Split a conjunction at top-level ``&`` operators."""
+    parts, depth, start = [], 0, 0
+
+    for position, char in enumerate(expression):
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+        elif char == "&" and depth == 0:
+            parts.append(expression[start:position])
+            start = position + 1
+
+    parts.append(expression[start:])
+    return parts
+
+
+_CONSTANT_COMPARISON = re.compile(
+    r"^\(?\s*\(?\s*(-?\d+)\s*\)?\s*(<=|>=|<|>|==|!=)"
+    r"\s*\(?\s*(-?\d+)\s*\)?\s*\)?$"
+)
+
+
+def _constant_true(condition: str) -> bool:
+    match = _CONSTANT_COMPARISON.fullmatch(condition.strip())
+
+    if match is None:
+        return False
+
+    left, operator, right = match.groups()
+    left, right = int(left), int(right)
+    return {
+        "<": left < right,
+        "<=": left <= right,
+        ">": left > right,
+        ">=": left >= right,
+        "==": left == right,
+        "!=": left != right,
+    }[operator]
+
+
+_NONNEGATIVE_SYMBOL = re.compile(
+    r"^(?:offsets|nt_i\d+|\d+|[A-Za-z_]\w*(?:_size_\d+|_stride_\d+|_size_\d+_\w*)|BLOCK)$"
+)
+_NONNEGATIVE_OPERATORS = re.compile(
+    r"[+*/%().,\s]|\b\d+\b|\b[A-Za-z_]\w*\b"
+)
+_NONNEGATIVE_CHECK = re.compile(r"^\(+\s*(.+?)\s*\)+\s*>=\s*0$")
+
+
+def _nonnegative_check_true(condition: str) -> bool:
+    match = _NONNEGATIVE_CHECK.fullmatch(condition.strip())
+
+    return match is not None and _expression_is_nonnegative(
+        _strip_outer_parens(match.group(1))
+    )
+
+
+def _expression_is_nonnegative(expression: str) -> bool:
+    """Whether an address expression is provably nonnegative.
+
+    Bounds checks add ``(index) >= 0`` for every coordinate.  Program ids,
+    vector offsets, shape/stride symbols and the arithmetic used to rebuild
+    coordinates from a linear index are all nonnegative.  Rejecting any
+    subtraction keeps this conservative: an unproven expression simply keeps
+    its check.
+    """
+    expression = expression.strip()
+
+    if "-" in expression or "**" in expression:
+        return False
+    if _NONNEGATIVE_OPERATORS.sub("", expression):
+        return False
+
+    for symbol in re.findall(r"[A-Za-z_]\w*|\d+", expression):
+        if symbol.isdigit():
+            continue
+        if symbol in {"tl", "program_id"}:
+            continue
+        if _NONNEGATIVE_SYMBOL.fullmatch(symbol):
+            continue
+        return False
+
+    return True
+
+
+def _simplify_mask(expression: str) -> str:
+    """Flatten, deduplicate and constant-fold a boolean mask expression.
+
+    Bounds masks are assembled from several independent checks (the program
+    mask, the view mask and one or two checks per coordinate).  The same check
+    is often contributed by more than one input tensor, and expanding a tile
+    repeats it again.  Because ``&`` is associative, idempotent and has no
+    side effects, flattening nested conjunctions and removing duplicate and
+    constant-true conjuncts is always safe.  It removes most of the integer
+    division from the address masks of tiled kernels without changing which
+    elements are enabled.
+    """
+    conditions: list[str] = []
+    pending = [expression]
+
+    while pending:
+        for part in _split_conjunction(pending.pop()):
+            part = _strip_outer_parens(part)
+
+            if len(_split_conjunction(part)) > 1:
+                pending.append(part)
+            elif (
+                part not in {"True", ""}
+                and not _constant_true(part)
+                and not _nonnegative_check_true(part)
+            ):
+                conditions.append(part)
+
+    unique = list(dict.fromkeys(conditions))
+
+    if not unique:
+        return "True"
+    if len(unique) == 1:
+        return unique[0]
+    return " & ".join(f"({condition})" for condition in unique)
+
+
 def _mask_for_coords(coords: tuple[str, ...], ctx: _EmitContext) -> str | None:
     if not ctx.vector_program:
         return ctx.mask_expr
@@ -3900,7 +4042,7 @@ def _source_bounds_mask(
 
     if not checks:
         return None
-    return " & ".join(f"({check})" for check in checks)
+    return _simplify_mask(" & ".join(f"({check})" for check in checks))
 
 
 def _load_other(info: _TensorInfo | None):
@@ -4160,7 +4302,7 @@ def _store_mask(
             )
 
         if masks:
-            return " & ".join(f"({mask})" for mask in masks)
+            return _simplify_mask(" & ".join(f"({mask})" for mask in masks))
     return _combined_mask(
         target,
         base,
@@ -4334,7 +4476,7 @@ def _combined_mask(
 
     if len(masks) == 1:
         return masks[0]
-    return " & ".join(f"({mask})" for mask in masks)
+    return _simplify_mask(" & ".join(f"({mask})" for mask in masks))
 
 
 def _zero_offset_expr(expr: str) -> bool:
