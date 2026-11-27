@@ -374,6 +374,7 @@ class _RuntimeValueContract:
     data_ptr_callable: bool = False
     storage_offset_callable: bool = False
     tensor_state: tuple | None = None
+    relaxed: bool = False
 
     @property
     def cacheable(self) -> bool:
@@ -452,7 +453,13 @@ class _RuntimeValueContract:
             value.storage_offset() if self.storage_offset_callable else None,
         )
 
-        if current_state != self.tensor_state:
+        expected = self.tensor_state
+
+        if self.relaxed and expected is not None:
+            current_state = current_state[:4]
+            expected = expected[:4]
+
+        if current_state != expected:
             return False
 
         if self.scalar_value is None:
@@ -470,6 +477,41 @@ class _VerifiedRuntimeCall:
     positional: tuple[_RuntimeValueContract, ...]
     keywords: tuple[tuple[str, _RuntimeValueContract], ...]
     two_tensor_state: tuple | None = None
+    relaxed: bool = False
+
+    def without_tensor_identity(self):
+        """Drop pointer/identity terms from the two-tensor cache key.
+
+        A static invocation plan reads tensors from the current call, so it
+        does not capture their pointers.  Ignoring identity and storage
+        location lets one prepared launch serve repeated calls that allocate
+        a fresh output buffer each time.
+        """
+        def relax(contract):
+            return (
+                replace(contract, relaxed=True) if contract.is_tensor else contract
+            )
+
+        positional = tuple(relax(contract) for contract in self.positional)
+        keywords = tuple(
+            (name, relax(contract)) for name, contract in self.keywords
+        )
+        state = self.two_tensor_state
+
+        if state is not None:
+            indices = {3, 9, 10, 11, 17, 18}
+            state = tuple(
+                0 if index in indices else value
+                for index, value in enumerate(state)
+            )
+
+        return replace(
+            self,
+            positional=positional,
+            keywords=keywords,
+            two_tensor_state=state,
+            relaxed=True,
+        )
 
     @property
     def cacheable(self) -> bool:
@@ -558,7 +600,7 @@ class _VerifiedRuntimeCall:
         first, second = args
 
         try:
-            return (
+            key = (
                 expected_name,
                 type(scalar),
                 _runtime_literal_key(scalar),
@@ -581,6 +623,11 @@ class _VerifiedRuntimeCall:
             )
         except (AttributeError, RuntimeError, TypeError):
             return None
+
+        if self.relaxed:
+            indices = {3, 9, 10, 11, 17, 18}
+            key = tuple(0 if i in indices else value for i, value in enumerate(key))
+        return key
 
     def matches(
         self,
@@ -907,6 +954,33 @@ def _runtime_call_identity(args, kwargs):
     return (len(args), *map(id, args), *map(id, kwargs.values()))
 
 
+def _runtime_static_identity(args, kwargs):
+    """Cache key based on static tensor metadata rather than object identity.
+
+    Static invocation plans pass the tensors from the current call to the
+    kernel, so a fresh output allocation with the same shape, strides, dtype
+    and device can reuse the prepared launch.
+    """
+
+    def describe(value):
+        if getattr(value, "shape", None) is not None and hasattr(value, "dtype"):
+            stride = getattr(value, "stride", None)
+            return (
+                type(value),
+                tuple(value.shape),
+                tuple(stride()) if callable(stride) else None,
+                value.dtype,
+                getattr(value, "device", None),
+            )
+        return (type(value), _runtime_literal_key(value))
+
+    return (
+        len(args),
+        tuple(describe(value) for value in args),
+        tuple((name, describe(value)) for name, value in kwargs.items()),
+    )
+
+
 def _two_tensor_call_identity(call_key):
     return (call_key[3], call_key[11], call_key[1], call_key[2])
 
@@ -1020,7 +1094,7 @@ def _verified_runtime_launch(launch):
         identity = (
             _two_tensor_call_identity(call_key)
             if call_key is not None
-            else _runtime_call_identity(args, kwargs)
+            else _runtime_static_identity(args, kwargs)
         )
 
         if (
@@ -1180,9 +1254,21 @@ def _runtime_wrapper(
             else None
         )
         owner_refs = _runtime_owner_refs(args, kwargs, binding_plan)
+        guard = _VerifiedRuntimeCall.from_call(abi, args, kwargs)
+
+        if (
+            invocation_plan is not None
+            and not getattr(invocation_plan, "requires_values", True)
+            and binding_plan is not None
+            and not binding_plan.jagged_owners
+        ):
+            # The plan reads tensors from the call itself, so a new output
+            # object with the same static metadata is safe to reuse.
+            guard = guard.without_tensor_identity()
+            owner_refs = ()
 
         return _PreparedRuntimeLaunch(
-            guard=_VerifiedRuntimeCall.from_call(abi, args, kwargs),
+            guard=guard,
             binding_plan=binding_plan,
             owner_refs=owner_refs,
             empty=False,

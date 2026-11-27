@@ -503,7 +503,7 @@ def _tuned_runtime_launch(
         _first_output,
         _public_values,
         _remember_verified_runtime_call,
-        _runtime_call_identity,
+        _runtime_static_identity,
     )
 
     active_identity = None
@@ -556,7 +556,7 @@ def _tuned_runtime_launch(
     def launch(*args, **kwargs):
         active_snapshot = active
         active_identity_snapshot = active_identity
-        identity = _runtime_call_identity(args, kwargs)
+        identity = _runtime_static_identity(args, kwargs)
 
         if (
             active_snapshot is not None
