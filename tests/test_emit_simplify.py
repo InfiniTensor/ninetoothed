@@ -57,3 +57,25 @@ def test_reduction_kernel_keeps_default_block():
     source = _reduce_kernel()._compilation.artifact.primary_source
 
     assert "block = 256" in source
+
+
+def test_multidimensional_kernel_keeps_default_block():
+    import ninetoothed
+
+    tile = block_size()
+
+    def arrangement(x, out):
+        return x.tile((tile, tile)), out.tile((tile, tile))
+
+    def application(x, out):
+        out = ntl.where(x < 0.0, -x, x)
+
+    kernel = ninetoothed.make(
+        arrangement,
+        application,
+        (Tensor(2), Tensor(2)),
+        kernel_name="test_emit_simplify_2d",
+    )
+    source = kernel._compilation.artifact.primary_source
+
+    assert "block = 256" in source

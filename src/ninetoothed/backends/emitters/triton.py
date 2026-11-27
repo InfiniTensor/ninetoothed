@@ -52,6 +52,38 @@ def _target_metadata(kernel: Kernel) -> dict[str, Any]:
     return dict(profile.get("metadata", {}))
 
 
+def _simple_flat_elementwise_kernel(kernel: Kernel) -> bool:
+    """Whether every tensor uses a single plain one-dimensional tile access.
+
+    Multi-dimensional and broadcast layouts have much more work per program
+    index, and a larger launch block made several of them several times
+    slower.  Restrict the larger block to the same simple shape that benefits
+    from the flat-mask simplification in the shared emitter.
+    """
+    program = getattr(kernel, "ssa", None)
+
+    if program is None:
+        return False
+
+    values = (*getattr(program, "inputs", ()), *getattr(program, "outputs", ()))
+
+    if not values:
+        return False
+
+    for value in values:
+        attrs = getattr(getattr(value, "type", None), "attrs", None) or {}
+
+        if any(op != "tile" for op in attrs.get("layout_operations", ())):
+            return False
+
+        templates = attrs.get("access_templates", ())
+
+        if len(templates) != 1 or len(templates[0].get("offsets", ())) != 1:
+            return False
+
+    return True
+
+
 @dataclass(frozen=True, kw_only=True)
 class TritonTarget(EmitterTarget):
     backend: Target = Target.TRITON
@@ -567,7 +599,10 @@ class TritonTarget(EmitterTarget):
         ssa_program = getattr(kernel, "ssa", None)
         schedule = dict(getattr(ssa_program, "metadata", {}).get("schedule", {}))
         default_block = (
-            1024 if schedule.get("granularity") == "elementwise-grid" else 256
+            1024
+            if schedule.get("granularity") == "elementwise-grid"
+            and _simple_flat_elementwise_kernel(kernel)
+            else 256
         )
         block_size = int(target_metadata.get("triton_block_size", default_block))
 
