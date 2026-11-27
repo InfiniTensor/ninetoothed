@@ -465,6 +465,7 @@ def _render_source(
         and not cooperative_reduction_program
     )
     reduction_rows_per_program = 1
+    reduction_rows_dynamic = False
 
     if vector_reduction_program and parameter_names.isdisjoint(
         {"nt_reduction_rows", "nt_reduction_row_mask"}
@@ -472,6 +473,11 @@ def _render_source(
         reduction_rows_per_program = target.reduction_rows_per_program(
             kernel, reduction_schedule
         )
+
+        if reduction_rows_per_program <= 1:
+            reduction_rows_dynamic = target.reduction_rows_dynamic(
+                kernel, reduction_schedule
+            )
 
     native_block_program = bool(
         target.can_emit_native_matmul(kernel)
@@ -517,7 +523,9 @@ def _render_source(
             "offsets" if vector_reduction_program else "0",
             group=row_group if group_mapping == "cooperative-loop" else None,
             program_index=(
-                "nt_reduction_rows" if reduction_rows_per_program > 1 else None
+                "nt_reduction_rows"
+                if reduction_rows_per_program > 1 or reduction_rows_dynamic
+                else None
             ),
         )
 
@@ -526,6 +534,8 @@ def _render_source(
                 f"(({grid_total}) + {reduction_rows_per_program - 1})"
                 f" // {reduction_rows_per_program}"
             )
+        # Dynamic row counts keep the logical grid total here; the Triton
+        # launcher divides it by the constexpr row count at launch time.
     elif group_mapping == "scalar-tile":
         axes = value_axes
         groups = row_group.get("groups_per_tile", 1)
@@ -591,7 +601,9 @@ def _render_source(
         block_program=vector_block_program,
         native_block_program=native_block_program,
         vector_program=vector_reduction_program,
-        batched_reduction=reduction_rows_per_program > 1,
+        batched_reduction=(
+            reduction_rows_per_program > 1 or reduction_rows_dynamic
+        ),
         coordinate_exprs=(
             coordinate_exprs
             if vector_reduction_program or cooperative_reduction_program
@@ -646,6 +658,7 @@ def _render_source(
         scalar_program=vector_scalar_program,
         cooperative_reduction_program=cooperative_reduction_program,
         reduction_rows_per_program=reduction_rows_per_program,
+        reduction_rows_dynamic=reduction_rows_dynamic,
     )
     context = target.schedule_context(context)
 

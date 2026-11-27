@@ -30,6 +30,10 @@ def _dynamic_row_arrangement(x, out):
     return x.tile((1, -1)), out.tile((1, -1))
 
 
+def _dynamic_row_reduced_arrangement(x, out):
+    return x.tile((1, -1)), out.tile((1,))
+
+
 def _row_reduced_arrangement(x, out, WIDTH=WIDTH):
     return x.tile((1, WIDTH)), out.tile((1,))
 
@@ -204,6 +208,51 @@ def test_short_row_reduction_batches_program_grid():
 
     indexed = DEFAULT_COMPILER.compile(replace(request, application=_source_store_sum))
     assert "nt_reduction_row_mask" not in indexed.artifact.primary_source
+
+
+def test_dynamic_short_row_reduction_batches_program_grid_at_launch():
+    """Runtime widths must still batch rows, using a launch-time constexpr."""
+    request = CompileRequest(
+        arrangement=_dynamic_row_reduced_arrangement,
+        application=_row_min,
+        tensors=(Tensor(2), Tensor(1)),
+        backend="triton",
+        max_num_configs=1,
+    )
+    batched = DEFAULT_COMPILER.compile(request)
+    original = DEFAULT_COMPILER.compile(
+        replace(
+            request,
+            pass_options={
+                "ssa.triton.optimize_schedule": {"batch_short_reductions": False}
+            },
+        )
+    )
+
+    assert batched.kernel.ssa.blocks == original.kernel.ssa.blocks
+    assert "NT_REDUCTION_ROWS: tl.constexpr" in batched.artifact.primary_source
+    assert "axis=1, keep_dims=True" in batched.artifact.primary_source
+    assert "NT_REDUCTION_ROWS" not in original.artifact.primary_source
+    assert "axis=0" in original.artifact.primary_source
+
+
+@pytest.mark.parametrize("device", get_available_devices())
+@pytest.mark.parametrize("width", (31, 64, 127, 1024))
+def test_dynamic_short_row_reduction_masks_tail_rows(device, width):
+    reduce_min = make(
+        _dynamic_row_reduced_arrangement,
+        _row_min,
+        (Tensor(2), Tensor(1)),
+        backend="triton",
+        max_num_configs=1,
+    )
+    x = torch.randn((137, width), device=device)
+    out = torch.full((139,), float("inf"), device=device)
+
+    assert "NT_REDUCTION_ROWS" in reduce_min._artifact.primary_source
+    reduce_min(x, out[1:-1])
+    torch.testing.assert_close(out[1:-1], x.min(dim=1).values)
+    assert out[[0, -1]].isinf().all()
 
 
 @pytest.mark.parametrize("device", get_available_devices())

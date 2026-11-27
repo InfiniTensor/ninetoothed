@@ -101,6 +101,13 @@ class TritonTarget(EmitterTarget):
 
         return short_reduction_row_batch(kernel, reduction)
 
+    def reduction_rows_dynamic(self, kernel, reduction) -> bool:
+        from ninetoothed.backends.triton_reductions import (
+            dynamic_reduction_row_batch,
+        )
+
+        return dynamic_reduction_row_batch(kernel, reduction)
+
     def vector_reduce(
         self, operator: str, operand: str, axis: int, *, keep_dims: bool = False
     ) -> str:
@@ -626,6 +633,7 @@ class TritonTarget(EmitterTarget):
 
         runtime_params = set(kernel.metadata.get("runtime_shape_params", ()))
         private_meta = tuple(context.private_meta_parameters)
+        dynamic_rows = context.reduction_rows_dynamic
         params = ",\n    ".join(
             (
                 *context.variables,
@@ -635,6 +643,7 @@ class TritonTarget(EmitterTarget):
                     for axis in context.shape_params
                 ],
                 *[f"{name}: tl.constexpr" for name, _value in private_meta],
+                *(["NT_REDUCTION_ROWS: tl.constexpr"] if dynamic_rows else []),
                 "BLOCK: tl.constexpr",
             )
         )
@@ -644,7 +653,12 @@ class TritonTarget(EmitterTarget):
             *context.shape_params,
         )
         kernel_args = ",\n        ".join(
-            (*context.variables, *context.outputs, *context.shape_params)
+            (
+                *context.variables,
+                *context.outputs,
+                *context.shape_params,
+                *(["NT_REDUCTION_ROWS=nt_reduction_rows"] if dynamic_rows else []),
+            )
         )
         private_kernel_args = "\n        ".join(
             f"{name}=_ninetoothed_{name.lower()}," for name, _value in private_meta
@@ -704,6 +718,7 @@ class TritonTarget(EmitterTarget):
         )
         launch_grid = f"({context.grid_total},)"
         launch_guard = ""
+        launch_rows = ""
 
         mask = (
             "True"
@@ -712,14 +727,18 @@ class TritonTarget(EmitterTarget):
         )
         row_setup = ""
 
-        if context.reduction_rows_per_program > 1:
-            rows = context.reduction_rows_per_program
+        if context.reduction_rows_per_program > 1 or dynamic_rows:
             reduction = schedule["reduction"]
             logical_total = common.rewrite_index_math(
                 common.product(
                     (*reduction["program_shape"], *reduction["parallel_shape"])
                 ),
                 c_style=False,
+            )
+            rows = (
+                "NT_REDUCTION_ROWS"
+                if dynamic_rows
+                else str(context.reduction_rows_per_program)
             )
             row_setup = (
                 f"nt_reduction_rows = ({program_id} * {rows} + "
@@ -728,6 +747,12 @@ class TritonTarget(EmitterTarget):
             )
             offsets += "[None, :]"
             mask = f"nt_reduction_row_mask & ({mask})"
+
+            if dynamic_rows:
+                launch_rows = (
+                    "    nt_reduction_rows = max(1, min(8, 1024 // block))\n"
+                )
+                launch_grid = f"(triton.cdiv({logical_total}, nt_reduction_rows),)"
 
         if uses_grid_stride_loop:
             logical_total = (
@@ -799,7 +824,7 @@ def {kernel.kernel_name}_kernel(
 
 def launch_{kernel.kernel_name}({launch_params}):
     block = {block}
-{launch_guard}    grid = {launch_grid}
+{launch_rows}{launch_guard}    grid = {launch_grid}
     {kernel.kernel_name}_kernel[grid](
         {kernel_args},
         {private_kernel_args}

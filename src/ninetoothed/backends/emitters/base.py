@@ -30,6 +30,7 @@ class ModuleRenderContext:
     scalar_program: bool
     cooperative_reduction_program: bool = False
     reduction_rows_per_program: int = 1
+    reduction_rows_dynamic: bool = False
     private_meta_parameters: tuple[tuple[str, int], ...] = ()
     scheduled_metadata: Mapping[str, Any] = field(default_factory=dict)
     lowering_plans: dict[str, Any] = field(default_factory=dict)
@@ -169,6 +170,9 @@ class EmitterTarget(ABC):
 
     def reduction_rows_per_program(self, kernel, reduction) -> int:
         return 1
+
+    def reduction_rows_dynamic(self, kernel, reduction) -> bool:
+        return False
 
     def vector_reduce(
         self, operator: str, operand: str, axis: int, *, keep_dims: bool = False

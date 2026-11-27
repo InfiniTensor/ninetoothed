@@ -56,8 +56,14 @@ _TILED_REDUCTION_LAYOUT_OPERATIONS = frozenset(
 )
 
 
-def short_reduction_row_batch(kernel, reduction):
-    """Batch independent, statically short tiles without changing the SSA domain."""
+def _short_reduction_candidate(kernel, reduction):
+    """Return whether a reduction may batch rows, and which tile shape it uses.
+
+    ``True`` means a single-row tile (``parallel_shape == ("1",)``), ``False``
+    a short tiled reduction.  ``None`` rejects the graph.  The width is
+    intentionally not inspected here so callers can decide whether a static or
+    a launch-time batch size is appropriate.
+    """
     optimization = kernel.ssa.metadata.get("optimization", {})
     single_row_tile = reduction["parallel_shape"] == ("1",)
 
@@ -68,31 +74,26 @@ def short_reduction_row_batch(kernel, reduction):
             "batch_short_reductions" if single_row_tile else "batch_tiled_reductions"
         )
     ):
-        return 1
+        return None
 
     schedule = kernel.ssa.metadata.get("schedule", {})
 
     if not single_row_tile and {"row_group", "block_reductions"} & schedule.keys():
-        return 1
-
-    width = str(reduction["extent"])
-
-    if not width.isdecimal() or not 2 <= int(width) <= 128:
-        return 1
+        return None
 
     logical_shape = _static_shape(
         (*reduction["program_shape"], *reduction["parallel_shape"])
     )
 
     if logical_shape is not None and prod(logical_shape) < 128:
-        return 1
+        return None
 
     operations = kernel.ssa.blocks[0].operations
     store = operations[-1]
     reductions = set(reduction["reductions"])
 
     if store.opcode != "mem.store" or set(store.attrs) - {"target", "target_shape"}:
-        return 1
+        return None
 
     for op in operations[:-1]:
         if (
@@ -100,21 +101,21 @@ def short_reduction_row_batch(kernel, reduction):
             or store.operands[1] in op.operands
             or any(len(result.type.shape) > 2 for result in op.results)
         ):
-            return 1
+            return None
 
         if op.opcode.startswith("reduce."):
             if op.results[0].name not in reductions or op.attrs.get("axis") not in {
                 1,
                 -1,
             }:
-                return 1
+                return None
         elif not (
             is_pointwise_expression(op)
             or op.opcode.startswith("dtype.")
             or op.opcode == "shape.dim"
             or (not op.attrs.get("source") and broadcast_view_parts(op))
         ):
-            return 1
+            return None
 
     for tensor in kernel.tensors:
         source_rank = tensor.attrs.get("source_ndim", tensor.ndim)
@@ -125,7 +126,7 @@ def short_reduction_row_batch(kernel, reduction):
         layout = tensor.layout
 
         if layout is None or len(layout.levels) != 1 or tensor.jagged_dim is not None:
-            return 1
+            return None
 
         layout_ops = set(tensor.attrs.get("layout_operations") or ())
         custom_tiling = tensor.attrs.get("custom_tiling", True)
@@ -138,7 +139,7 @@ def short_reduction_row_batch(kernel, reduction):
                 or len(layout.application_shape) != source_rank
                 or layout.application_shape[0].render() != "1"
             ):
-                return 1
+                return None
         elif (
             "tile" not in layout_ops
             or layout_ops - _TILED_REDUCTION_LAYOUT_OPERATIONS
@@ -150,7 +151,22 @@ def short_reduction_row_batch(kernel, reduction):
                 and (custom_tiling or "pad" in layout_ops)
             )
         ):
-            return 1
+            return None
+
+    return single_row_tile
+
+
+def short_reduction_row_batch(kernel, reduction):
+    """Batch independent, statically short tiles without changing the SSA domain."""
+    single_row_tile = _short_reduction_candidate(kernel, reduction)
+
+    if single_row_tile is None:
+        return 1
+
+    width = str(reduction["extent"])
+
+    if not width.isdecimal() or not 2 <= int(width) <= 128:
+        return 1
 
     if single_row_tile:
         return 8
@@ -159,6 +175,22 @@ def short_reduction_row_batch(kernel, reduction):
     column_block = 1 << (int(width) - 1).bit_length()
 
     return min(64, max(8, 256 // column_block))
+
+
+def dynamic_reduction_row_batch(kernel, reduction):
+    """Batch rows when the width is a launch-time symbol.
+
+    The row count is a constexpr kernel parameter chosen from ``BLOCK`` at
+    launch, so a single generated kernel covers narrow and wide rows: eight
+    rows for width <= 128, fewer rows as the block grows, and one row once the
+    block reaches 1024 elements.
+    """
+    single_row_tile = _short_reduction_candidate(kernel, reduction)
+
+    if single_row_tile is not True:
+        return False
+
+    return not str(reduction["extent"]).isdecimal()
 
 
 class TritonBlockReductions(Pass):
