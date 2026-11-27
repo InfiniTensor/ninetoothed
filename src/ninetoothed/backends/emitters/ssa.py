@@ -4439,9 +4439,18 @@ def _buffer_storage_extent(info: _TensorInfo, *, fallback: str) -> str:
     if not shape or len(shape) != len(strides):
         return fallback
 
-    terms = [f"(({dim}) - 1) * ({stride})" for dim, stride in zip(shape, strides)]
+    # A statically unit dimension contributes zero to the storage extent.
+    # Dropping the term also avoids referring to a stride that the compiler
+    # deliberately omits from the launch ABI (unit dimensions have no
+    # meaningful stride), which otherwise leaves an undefined symbol in
+    # backends that render explicit buffer extents, such as TileLang.
+    terms = [
+        f"(({dim}) - 1) * ({stride})"
+        for dim, stride in zip(shape, strides)
+        if not _is_one_expr(str(dim))
+    ]
 
-    return "1 + " + " + ".join(terms)
+    return "1 + " + " + ".join(terms) if terms else "1"
 
 
 def _combined_mask(
