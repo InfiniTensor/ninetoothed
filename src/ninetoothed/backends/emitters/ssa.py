@@ -4383,6 +4383,12 @@ def _flat_elementwise_mask(
     if info.attrs and info.attrs.get("jagged_offsets_param"):
         return None
 
+    layout_ops = tuple(info.attrs.get("layout_operations", ())) if info.attrs else ()
+    # An expanded/broadcast tensor reuses one source element for many program
+    # indices, so the flat program index is *not* its logical index.
+    if any(op != "tile" for op in layout_ops):
+        return None
+
     dtype_level = _dtype_level(info.name, ctx) if level is None else int(level or 0)
     template = _access_template(info, dtype_level)
 
@@ -4404,24 +4410,27 @@ def _flat_elementwise_mask(
     replacements.update(
         {f"value_{index}": coord for index, coord in enumerate(coords)}
     )
-    logical_index = _replace_symbols(offsets[0], replacements)
-
     # A flat-contiguous elementwise program decodes the flat program index
     # into ``index // T`` / ``index % T`` and the template then re-linearizes
-    # it as ``outer_index * T + value_0``.  When both halves use the same T,
-    # that round trip is exactly the flat index, so use it directly instead
-    # of emitting the (expensive) division and remainder.
+    # it as ``outer_index * T + value_0``.  Only when the template offset has
+    # exactly this shape (and the two halves use the same T) is the round trip
+    # the flat index; otherwise keep the general expression.
     outer_match = re.search(
         r"index\s*\)*\s*//\s*\(+\s*([A-Za-z_]\w*)\s*\)+", ctx.outer_index_expr
     )
     coord_match = re.search(r"index\s*%\s*\(?\s*([A-Za-z_]\w*)\s*\)?", view_index)
-
-    if (
+    roundtrip = (
         outer_match is not None
         and coord_match is not None
         and outer_match.group(1) == coord_match.group(1)
-    ):
+        and offsets[0].replace(" ", "")
+        == f"outer_index*{outer_match.group(1)}+value_0"
+    )
+
+    if roundtrip:
         logical_index = ctx.target.index_name
+    else:
+        logical_index = _replace_symbols(offsets[0], replacements)
 
     extent = _product(tuple(str(dim) for dim in info.source_shape))
     check = f"(({logical_index}) < ({extent}))"
