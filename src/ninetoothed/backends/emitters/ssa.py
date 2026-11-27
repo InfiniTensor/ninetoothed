@@ -4533,6 +4533,30 @@ def _zero_offset_expr(expr: str) -> bool:
     return _is_zero_expr(expr) or bool(re.fullmatch(r"0\s*\*\s*.+", expr.strip()))
 
 
+def _strip_redundant_parens(expr: str) -> str:
+    """Normalize an expression by dropping whitespace and outer parentheses."""
+    expr = re.sub(r"\s+", "", expr)
+
+    while expr.startswith("(") and expr.endswith(")"):
+        depth = 0
+        outer = True
+
+        for index, character in enumerate(expr):
+            if character == "(":
+                depth += 1
+            elif character == ")":
+                depth -= 1
+                if depth == 0 and index != len(expr) - 1:
+                    outer = False
+                    break
+
+        if not outer:
+            break
+        expr = expr[1:-1]
+
+    return expr
+
+
 def _flat_elementwise_mask(
     info: _TensorInfo | None,
     ctx: _EmitContext,
@@ -4614,8 +4638,11 @@ def _flat_elementwise_mask(
         outer_match is not None
         and coord_match is not None
         and outer_match.group(1) == coord_match.group(1)
-        and offsets[0].replace(" ", "")
-        == f"outer_index*{outer_match.group(1)}+value_0"
+        and re.fullmatch(
+            rf"\(?outer_index\*{re.escape(outer_match.group(1))}\)?\+value_0",
+            _strip_redundant_parens(offsets[0]),
+        )
+        is not None
     )
 
     if roundtrip:
