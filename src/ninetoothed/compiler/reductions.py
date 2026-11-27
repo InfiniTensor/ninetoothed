@@ -76,6 +76,7 @@ def analyze_reductions(program: ssa.Program, tensors=()) -> Mapping[str, Any]:
     definitions = _definitions(scoped_operations)
     forwarded_values = _forwarded_values(program)
     tensor_specs = {tensor.name: tensor for tensor in tensors}
+    shape_find = _application_shape_equivalence(tensors)
 
     operations = program.blocks[0].operations if len(program.blocks) == 1 else ()
     single_store = bool(
@@ -117,6 +118,7 @@ def analyze_reductions(program: ssa.Program, tensors=()) -> Mapping[str, Any]:
             definitions,
             forwarded_values,
             tensor_specs,
+            shape_find=shape_find,
             allow_single_row_broadcast=uniform_domain
             and independent_stores
             and operand_type is not None
@@ -221,6 +223,7 @@ def _domain(
     forwarded_values,
     tensor_specs,
     *,
+    shape_find=None,
     allow_single_row_broadcast=False,
 ):
     if len(operation.operands) != 1 or len(operation.results) != 1:
@@ -282,6 +285,7 @@ def _domain(
         input_shape=input_shape,
         result_shape=result_shape,
         value_types=value_types,
+        shape_find=shape_find,
         allow_single_row_broadcast=allow_single_row_broadcast,
     )
     stores = _reachable_stores(
@@ -335,6 +339,54 @@ def _domain(
     )
 
 
+def _application_shape_equivalence(tensors):
+    """Unify application-shape dims of tensors sharing one arranged domain.
+
+    An arrangement maps every tensor to the same application iteration space.
+    Two tensors with identical application rank and target-dimension mapping
+    therefore have equal extents on each application axis, even when the
+    compiler assigned a different runtime shape symbol to each tensor.  Treating
+    those extents as equal lets the row-vector schedule see through the
+    ``x.tile(...)`` / ``out.tile(...)`` shape-symbol distinction that otherwise
+    forces scalar-fallback reductions (for example in softmax).
+    """
+    parent = {}
+
+    def find(name):
+        parent.setdefault(name, name)
+
+        while parent[name] != name:
+            parent[name] = parent[parent[name]]
+            name = parent[name]
+        return name
+
+    groups = defaultdict(list)
+
+    for tensor in tensors:
+        layout = getattr(tensor, "layout", None)
+
+        if layout is None or not layout.application_shape or not layout.levels:
+            continue
+
+        dims = tuple(dim.render() for dim in layout.application_shape)
+        target_dims = tuple(
+            "None" if dim is None else dim.render()
+            for dim in layout.levels[0].target_dims
+        )
+        groups[(len(dims), target_dims)].append(dims)
+
+    for members in groups.values():
+        if len(members) < 2:
+            continue
+
+        for dims in members[1:]:
+            for left, right in zip(members[0], dims):
+                if left == right or (left.isidentifier() and right.isidentifier()):
+                    parent[find(right)] = find(left)
+
+    return find
+
+
 def _consumer_contract(
     result,
     users,
@@ -343,8 +395,16 @@ def _consumer_contract(
     input_shape,
     result_shape,
     value_types,
+    shape_find=None,
     allow_single_row_broadcast=False,
 ):
+    def canonical(shape):
+        dims = tuple(str(dim) for dim in shape)
+
+        return tuple(shape_find(dim) for dim in dims) if shape_find else dims
+
+    input_shape = canonical(input_shape)
+    result_shape = canonical(result_shape)
     broadcast_shape = input_shape[:axis] + ("1",) + input_shape[axis + 1 :]
     allowed_shapes = {(), result_shape, broadcast_shape, input_shape}
     pending = [
@@ -387,8 +447,7 @@ def _consumer_contract(
                 if (
                     stored_type is not None
                     and target_shape is not None
-                    and tuple(str(dim) for dim in stored_type.shape)
-                    != tuple(str(dim) for dim in target_shape)
+                    and canonical(stored_type.shape) != canonical(target_shape)
                     and not (
                         allow_single_row_broadcast
                         and all(
@@ -413,11 +472,7 @@ def _consumer_contract(
 
             if operation.opcode == "tensor.view":
                 source_type = value_types.get(value)
-                source_shape = (
-                    ()
-                    if source_type is None
-                    else tuple(str(dim) for dim in source_type.shape)
-                )
+                source_shape = () if source_type is None else canonical(source_type.shape)
 
                 view_contract = _broadcast_view_contract(operation, axis, source_shape)
 
@@ -427,7 +482,7 @@ def _consumer_contract(
                 consumer_broadcast_ready |= view_contract
 
             for consumer_result in operation.results:
-                shape = tuple(str(dim) for dim in consumer_result.type.shape)
+                shape = canonical(consumer_result.type.shape)
 
                 if shape not in allowed_shapes:
                     return False, "consumer shape is not in the reduction domain"

@@ -24,6 +24,10 @@ def _row_arrangement(x, out, WIDTH=WIDTH):
     return x.tile((1, WIDTH)), out.tile((1, WIDTH))
 
 
+def _dynamic_row_arrangement(x, out):
+    return x.tile((1, -1)), out.tile((1, -1))
+
+
 def _row_reduced_arrangement(x, out, WIDTH=WIDTH):
     return x.tile((1, WIDTH)), out.tile((1,))
 
@@ -140,6 +144,25 @@ def _request():
         backend="triton",
         tensor_dtypes={"x": "float32", "out": "float32"},
     )
+
+
+def test_dynamic_row_extent_shares_shape_domain_with_store():
+    """Runtime-sized row tiles must not fall back to per-lane scan loops."""
+    compilation = DEFAULT_COMPILER.compile(
+        CompileRequest(
+            arrangement=_dynamic_row_arrangement,
+            application=_row_normalize,
+            tensors=(Tensor(2), Tensor(2)),
+            backend="triton",
+            max_num_configs=1,
+        )
+    )
+    schedule = compilation.artifact.metadata["ssa_schedule"]["reduction"]
+
+    assert schedule["mode"] == "row-vector"
+    source = compilation.artifact.primary_source
+    assert "tl.max(" in source and "tl.sum(" in source
+    assert "for v" not in source
 
 
 def test_reduction_domain_selects_triton_row_vector_schedule():
