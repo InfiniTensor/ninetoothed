@@ -564,7 +564,12 @@ class TritonTarget(EmitterTarget):
         body = common.rewrite_index_math(context.body, c_style=False)
         target_metadata = _target_metadata(kernel)
         grid_limit = target_metadata.get("triton_grid_limit")
-        block_size = int(target_metadata.get("triton_block_size", 256))
+        ssa_program = getattr(kernel, "ssa", None)
+        schedule = dict(getattr(ssa_program, "metadata", {}).get("schedule", {}))
+        default_block = (
+            1024 if schedule.get("granularity") == "elementwise-grid" else 256
+        )
+        block_size = int(target_metadata.get("triton_block_size", default_block))
 
         if block_size < 1 or block_size & (block_size - 1):
             raise ValueError("Triton block size must be a positive power of two.")

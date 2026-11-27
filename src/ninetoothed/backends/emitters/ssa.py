@@ -1210,6 +1210,14 @@ def _emit_operation(op: ssa.Operation, ctx: _EmitContext) -> None:
                 extract_indices=extract_indices,
             )
 
+        if not op.attrs.get("source"):
+            simplified = _flat_elementwise_mask(
+                info, ctx, view_index, base_mask, level=target_level
+            )
+
+            if simplified is not None:
+                mask = simplified
+
         mask = _materialize_bool_expr(mask, ctx)
         ctx.lines.append(ctx.target.store(tensor, store_index, value, mask=mask))
 
@@ -3807,15 +3815,22 @@ def _load_tensor(
         ),
     )
     source_index = _materialize_index_expr(source_index, ctx)
+    base_mask = _load_base_mask(source_index, ctx)
     mask = _combined_mask(
         ctx.target,
-        _load_base_mask(source_index, ctx),
+        base_mask,
         info,
         view_index,
         ctx=ctx,
         extract_indices=extract_indices,
         value_coords=value_coords,
     )
+    simplified = _flat_elementwise_mask(
+        info, ctx, view_index, base_mask, level=_dtype_level(name, ctx)
+    )
+
+    if simplified is not None:
+        mask = simplified
 
     return _masked_load(name, source_index, mask, info, ctx)
 
@@ -4322,6 +4337,98 @@ def _combined_mask(
     return " & ".join(f"({mask})" for mask in masks)
 
 
+def _zero_offset_expr(expr: str) -> bool:
+    """Whether a view linear offset is statically zero (``0 * stride``)."""
+    return _is_zero_expr(expr) or bool(re.fullmatch(r"0\s*\*\s*.+", expr.strip()))
+
+
+def _flat_elementwise_mask(
+    info: _TensorInfo | None,
+    ctx: _EmitContext,
+    view_index: str,
+    base: str | None,
+    *,
+    level: int | None = None,
+) -> str | None:
+    """Simplify bounds checks for flat-contiguous elementwise vector programs.
+
+    In an elementwise-grid vector program, a tensor is read through a single
+    one-dimensional tile template whose logical offset is
+    ``outer_index * tile + value_0``.  With ``outer_index = index // tile`` and
+    ``value_0 = index % tile`` this is exactly the program's flat ``index``.
+    Consequently every per-coordinate check in the template mask is redundant
+    and the source-extent check alone is sufficient.  Dropping the redundant
+    conjuncts removes a large amount of integer division and comparison work
+    from every element of every pointwise kernel.
+
+    Returns ``None`` when the shape of the access does not match this pattern,
+    in which case the caller keeps the original (conservative) mask.
+    """
+    if not ctx.target.vector_value_semantics:
+        return None
+    if ctx.block_program or ctx.native_block_program or ctx.vector_program:
+        return None
+    if ctx.cooperative_reduction_program or ctx.reduce_axis is not None:
+        return None
+
+    ssa_program = getattr(ctx.kernel, "ssa", None)
+    schedule = dict(getattr(ssa_program, "metadata", {}).get("schedule", {}))
+
+    if schedule.get("granularity") != "elementwise-grid":
+        return None
+    if info is None or not info.source_shape:
+        return None
+    if info.view_linear_offset and not _zero_offset_expr(info.view_linear_offset):
+        return None
+    if info.attrs and info.attrs.get("jagged_offsets_param"):
+        return None
+
+    dtype_level = _dtype_level(info.name, ctx) if level is None else int(level or 0)
+    template = _access_template(info, dtype_level)
+
+    if template is None:
+        return None
+
+    offsets = tuple(str(value) for value in template.get("offsets", ()))
+
+    if len(offsets) != 1:
+        return None
+
+    shape = tuple(str(dim) for dim in template.get("shape", ()))
+    coords = _coords_from_linear(view_index, shape, ctx.target)
+
+    if len(coords) != 1:
+        return None
+
+    replacements = {"outer_index": ctx.outer_index_expr}
+    replacements.update(
+        {f"value_{index}": coord for index, coord in enumerate(coords)}
+    )
+    logical_index = _replace_symbols(offsets[0], replacements)
+
+    # A flat-contiguous elementwise program decodes the flat program index
+    # into ``index // T`` / ``index % T`` and the template then re-linearizes
+    # it as ``outer_index * T + value_0``.  When both halves use the same T,
+    # that round trip is exactly the flat index, so use it directly instead
+    # of emitting the (expensive) division and remainder.
+    outer_match = re.search(
+        r"index\s*\)*\s*//\s*\(+\s*([A-Za-z_]\w*)\s*\)+", ctx.outer_index_expr
+    )
+    coord_match = re.search(r"index\s*%\s*\(?\s*([A-Za-z_]\w*)\s*\)?", view_index)
+
+    if (
+        outer_match is not None
+        and coord_match is not None
+        and outer_match.group(1) == coord_match.group(1)
+    ):
+        logical_index = ctx.target.index_name
+
+    extent = _product(tuple(str(dim) for dim in info.source_shape))
+    check = f"(({logical_index}) < ({extent}))"
+
+    return f"({base}) & {check}" if base else check
+
+
 def _access_template(info: _TensorInfo | None, level: int) -> Mapping[str, Any] | None:
     if info is None or info.attrs is None:
         return None
@@ -4351,9 +4458,7 @@ def _coords_from_linear(
 
 
 def _target_index_expr(target: _Target, expr: str) -> str:
-    rewritten = _rewrite_index_math(expr, c_style=target.c_style_syntax)
-
-    return rewritten
+    return _rewrite_index_math(expr, c_style=target.c_style_syntax)
 
 
 def _materialize_index_expr(
