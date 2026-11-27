@@ -1,6 +1,8 @@
 import ast
+from dataclasses import replace
 
 import pytest
+import sympy
 import torch
 
 import ninetoothed.language as ntl
@@ -163,6 +165,54 @@ def test_dynamic_row_extent_shares_shape_domain_with_store():
     source = compilation.artifact.primary_source
     assert "tl.max(" in source and "tl.sum(" in source
     assert "for v" not in source
+
+
+def test_short_row_reduction_batches_program_grid():
+    request = CompileRequest(
+        arrangement=_fixed_row_reduced_arrangement,
+        application=_row_min,
+        tensors=(Tensor(shape=(137, 127)), Tensor(shape=(137,))),
+        backend="triton",
+        max_num_configs=1,
+    )
+    batched = DEFAULT_COMPILER.compile(request)
+    original = DEFAULT_COMPILER.compile(
+        replace(
+            request,
+            pass_options={
+                "ssa.triton.optimize_schedule": {"batch_short_reductions": False}
+            },
+        )
+    )
+
+    assert batched.kernel.ssa.blocks == original.kernel.ssa.blocks
+    assert int(sympy.sympify(batched.launch_plan.grid[0].render())) == 18
+    assert int(sympy.sympify(original.launch_plan.grid[0].render())) == 137
+    assert "axis=1, keep_dims=True" in batched.artifact.primary_source
+    assert "axis=0" in original.artifact.primary_source
+
+    indexed = DEFAULT_COMPILER.compile(replace(request, application=_source_store_sum))
+    assert "nt_reduction_row_mask" not in indexed.artifact.primary_source
+
+
+@pytest.mark.parametrize("device", get_available_devices())
+@pytest.mark.parametrize("dtype", (torch.float32, torch.float16, torch.bfloat16))
+def test_short_row_reduction_masks_tail_blocks(device, dtype):
+    reduce_min = make(
+        _fixed_row_reduced_arrangement,
+        _row_min,
+        (Tensor(2), Tensor(1)),
+        backend="triton",
+        max_num_configs=1,
+    )
+    x = torch.randn((137, 127 * 2), device=device, dtype=dtype)[:, ::2]
+    out = torch.full((139, 2), float("nan"), device=device, dtype=dtype)
+
+    assert "nt_reduction_row_mask" in reduce_min._artifact.primary_source
+    reduce_min(x, out[1:-1, 0])
+    torch.testing.assert_close(out[1:-1, 0], x.min(dim=1).values)
+    assert out[:, 1].isnan().all()
+    assert out[[0, -1], 0].isnan().all()
 
 
 def test_reduction_domain_selects_triton_row_vector_schedule():
@@ -474,6 +524,11 @@ def test_triton_row_vector_reduction_runtime(device, tmp_path):
     )
     invalid_x = torch.randn((37, 64), device=device)
     invalid_output = torch.empty((37,), device=device)
+
+    x = torch.randn((137, 127), device=device)
+    output = torch.empty((137,), device=device)
+    dynamic_aot(x, output)
+    torch.testing.assert_close(output, x.min(dim=1).values)
 
     for launch in (
         dynamic_jit,

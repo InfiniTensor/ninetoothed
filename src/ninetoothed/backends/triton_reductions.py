@@ -1,9 +1,8 @@
-"""Opt-in block scheduling for small, straight-line reduction graphs.
+"""Triton scheduling for short rows and optional block reductions.
 
 Insert ``ssa.triton.block_reductions`` after the default schedule passes and
-before target validation through ``CompileRequest.pipeline``. The default
-pipeline is unchanged. Rejected graphs retain their original schedule, with
-the reason recorded in ``schedule.block_reductions``.
+before target validation through ``CompileRequest.pipeline``. Rejected graphs
+retain their original schedule with a reason in ``schedule.block_reductions``.
 
 ``CompileRequest.pass_options`` can set ``max_block_elements`` (default 4096)
 and ``max_total_elements`` (default 32768) for this pass. The latter bounds the
@@ -11,14 +10,15 @@ sum of SSA value sizes, conservatively estimating register pressure rather than
 predicting occupancy. The block size also has a hard limit of 65536 elements.
 These limits are candidate controls, not an automatic tuning policy.
 
-Only FP32 reductions with explicit axes are scheduled. Parallel summation can
-change rounding relative to the serial fallback; it is not bitwise equivalent.
+The optional block pass selects FP32 reductions with explicit axes. Parallel
+summation can change rounding relative to the serial fallback.
 """
 
 from dataclasses import replace
 from math import prod
 
 from ninetoothed.backends.core import Target
+from ninetoothed.compiler.effects import broadcast_view_parts, is_pointwise_expression
 from ninetoothed.compiler.passes import LANGUAGE_SPECIFIC, Pass
 from ninetoothed.dtype import normalize_dtype
 
@@ -51,6 +51,78 @@ _OPERATIONS = frozenset(
         "mem.store",
     }
 )
+
+
+def short_reduction_row_batch(kernel, reduction):
+    """Batch independent, statically short tiles without changing the SSA domain."""
+    if (
+        not kernel.ssa.metadata.get("optimization", {}).get("batch_short_reductions")
+        or reduction["axis"] != 1
+        or reduction["parallel_shape"] != ("1",)
+    ):
+        return 1
+
+    width = str(reduction["extent"])
+
+    if not width.isdecimal() or not 2 <= int(width) <= 128:
+        return 1
+
+    outer = _static_shape(reduction["program_shape"])
+
+    if outer is not None and prod(outer) < 128:
+        return 1
+
+    operations = kernel.ssa.blocks[0].operations
+    store = operations[-1]
+    reductions = set(reduction["reductions"])
+
+    if store.opcode != "mem.store" or set(store.attrs) - {"target", "target_shape"}:
+        return 1
+
+    for op in operations[:-1]:
+        if (
+            op.regions
+            or store.operands[1] in op.operands
+            or any(len(result.type.shape) > 2 for result in op.results)
+        ):
+            return 1
+
+        if op.opcode.startswith("reduce."):
+            if op.results[0].name not in reductions or op.attrs.get("axis") not in {
+                1,
+                -1,
+            }:
+                return 1
+        elif not (
+            is_pointwise_expression(op)
+            or op.opcode.startswith("dtype.")
+            or op.opcode == "shape.dim"
+            or (not op.attrs.get("source") and broadcast_view_parts(op))
+        ):
+            return 1
+
+    for tensor in kernel.tensors:
+        source_rank = tensor.attrs.get("source_ndim", tensor.ndim)
+
+        if source_rank == 0:
+            continue
+
+        layout = tensor.layout
+
+        if (
+            layout is None
+            or len(layout.levels) != 1
+            or tensor.jagged_dim is not None
+            or tensor.attrs.get("custom_tiling", True)
+            or tuple(tensor.attrs.get("layout_operations", ())) != ("tile",)
+            or source_rank not in {1, 2}
+            or len(layout.application_shape) != source_rank
+            or layout.application_shape[0].render() != "1"
+        ):
+            return 1
+
+    # Eight rows fit within 1024 elements even at the maximum eligible width.
+    return 8
 
 
 class TritonBlockReductions(Pass):

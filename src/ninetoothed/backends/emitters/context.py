@@ -83,6 +83,7 @@ class EmitContext:
     native_block_program: bool = False
     layout_contiguous: bool = False
     vector_program: bool = False
+    batched_reduction: bool = False
     reduction_lane: str | None = None
     cooperative_reduction_program: bool = False
     scheduled_reductions: frozenset[str] = frozenset()
@@ -142,6 +143,7 @@ class EmitContext:
             "native_block_program": self.native_block_program,
             "layout_contiguous": self.layout_contiguous,
             "vector_program": self.vector_program,
+            "batched_reduction": self.batched_reduction,
             "reduction_lane": self.reduction_lane,
             "cooperative_reduction_program": self.cooperative_reduction_program,
             "scheduled_reductions": self.scheduled_reductions,

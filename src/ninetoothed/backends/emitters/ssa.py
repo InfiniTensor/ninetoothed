@@ -462,6 +462,15 @@ def _render_source(
         and not vector_block_program
         and not cooperative_reduction_program
     )
+    reduction_rows_per_program = 1
+
+    if vector_reduction_program and parameter_names.isdisjoint(
+        {"nt_reduction_rows", "nt_reduction_row_mask"}
+    ):
+        reduction_rows_per_program = target.reduction_rows_per_program(
+            kernel, reduction_schedule
+        )
+
     native_block_program = bool(
         target.can_emit_native_matmul(kernel)
         and split_outer_inner
@@ -505,6 +514,13 @@ def _render_source(
             "offsets" if vector_reduction_program else "0",
             group=row_group if group_mapping == "cooperative-loop" else None,
         )
+
+        if reduction_rows_per_program > 1:
+            outer_index_expr = "nt_reduction_rows"
+            grid_total = (
+                f"(({grid_total}) + {reduction_rows_per_program - 1})"
+                f" // {reduction_rows_per_program}"
+            )
     elif group_mapping == "scalar-tile":
         axes = value_axes
         groups = row_group.get("groups_per_tile", 1)
@@ -570,6 +586,7 @@ def _render_source(
         block_program=vector_block_program,
         native_block_program=native_block_program,
         vector_program=vector_reduction_program,
+        batched_reduction=reduction_rows_per_program > 1,
         coordinate_exprs=(
             coordinate_exprs
             if vector_reduction_program or cooperative_reduction_program
@@ -623,6 +640,7 @@ def _render_source(
         ),
         scalar_program=vector_scalar_program,
         cooperative_reduction_program=cooperative_reduction_program,
+        reduction_rows_per_program=reduction_rows_per_program,
     )
     context = target.schedule_context(context)
 
@@ -803,6 +821,7 @@ def _render_body(
     native_block_program: bool = False,
     layout_contiguous: bool = False,
     vector_program: bool = False,
+    batched_reduction: bool = False,
     coordinate_exprs: tuple[str, ...] = (),
     reduction_schedule: Mapping[str, Any] | None = None,
     cooperative_reduction_program: bool = False,
@@ -921,6 +940,7 @@ def _render_body(
         native_block_program=native_block_program,
         layout_contiguous=layout_contiguous,
         vector_program=vector_program,
+        batched_reduction=batched_reduction,
         reduction_lane="offsets" if reduction_schedule is not None else None,
         cooperative_reduction_program=cooperative_reduction_program,
         scheduled_reductions=frozenset(
@@ -1256,7 +1276,13 @@ def _simplify_mask(expression: str) -> str:
 def _mask_for_coords(coords: tuple[str, ...], ctx: _EmitContext) -> str | None:
     if not ctx.vector_program:
         return ctx.mask_expr
-    return ctx.mask_expr if _coords_use_reduction_lane(coords, ctx) else None
+
+    uses_reduction_lane = _coords_use_reduction_lane(coords, ctx)
+
+    if ctx.batched_reduction and not uses_reduction_lane:
+        return "nt_reduction_row_mask"
+
+    return ctx.mask_expr if uses_reduction_lane else None
 
 
 def _mask_for_axes(axes: tuple[str, ...], ctx: _EmitContext) -> str | None:
@@ -1470,7 +1496,12 @@ def _emit_value(name: str, ctx: _EmitContext) -> str:
             if mask is not None:
                 operand = ctx.target.where(mask, operand, identity)
 
-            expr = ctx.target.vector_reduce(operator, operand, 0)
+            expr = ctx.target.vector_reduce(
+                operator,
+                operand,
+                1 if ctx.batched_reduction else 0,
+                keep_dims=ctx.batched_reduction,
+            )
             ctx.lines.append(ctx.target.local_decl(result_type, local, expr))
             ctx.memo[name] = local
 

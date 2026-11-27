@@ -96,8 +96,17 @@ class TritonTarget(EmitterTarget):
     def program_id(self, axis: int = 0) -> str:
         return f"tl.program_id({axis})"
 
-    def vector_reduce(self, operator: str, operand: str, axis: int) -> str:
-        return f"tl.{operator}({operand}, axis={axis})"
+    def reduction_rows_per_program(self, kernel, reduction) -> int:
+        from ninetoothed.backends.triton_reductions import short_reduction_row_batch
+
+        return short_reduction_row_batch(kernel, reduction)
+
+    def vector_reduce(
+        self, operator: str, operand: str, axis: int, *, keep_dims: bool = False
+    ) -> str:
+        dims = ", keep_dims=True" if keep_dims else ""
+
+        return f"tl.{operator}({operand}, axis={axis}{dims})"
 
     def dtype_sample(self, dtype: str) -> str:
         return f"tl.full((), 1, tl.{common.normalize_dtype(dtype)})"
@@ -701,6 +710,20 @@ class TritonTarget(EmitterTarget):
             if context.block_program or context.scalar_program
             else f"offsets < ({context.total})"
         )
+        row_setup = ""
+
+        if context.reduction_rows_per_program > 1:
+            rows = context.reduction_rows_per_program
+            logical_total = common.rewrite_index_math(
+                common.product(schedule["reduction"]["program_shape"]), c_style=False
+            )
+            row_setup = (
+                f"nt_reduction_rows = ({program_id} * {rows} + "
+                f"tl.arange(0, {rows}))[:, None]\n"
+                f"nt_reduction_row_mask = nt_reduction_rows < ({logical_total})\n"
+            )
+            offsets += "[None, :]"
+            mask = f"nt_reduction_row_mask & ({mask})"
 
         if uses_grid_stride_loop:
             logical_total = (
@@ -741,7 +764,7 @@ class TritonTarget(EmitterTarget):
 
         if not uses_grid_stride_loop:
             kernel_body = (
-                f"offsets = {offsets}\n"
+                f"{row_setup}offsets = {offsets}\n"
                 f"{self.index_name} = offsets\n"
                 f"mask = {mask}\n"
                 f"{body}"

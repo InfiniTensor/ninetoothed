@@ -29,6 +29,7 @@ class ModuleRenderContext:
     block_program: bool
     scalar_program: bool
     cooperative_reduction_program: bool = False
+    reduction_rows_per_program: int = 1
     private_meta_parameters: tuple[tuple[str, int], ...] = ()
     scheduled_metadata: Mapping[str, Any] = field(default_factory=dict)
     lowering_plans: dict[str, Any] = field(default_factory=dict)
@@ -166,7 +167,12 @@ class EmitterTarget(ABC):
             f"Emitter {type(self).__name__} has no program-id expression."
         )
 
-    def vector_reduce(self, operator: str, operand: str, axis: int) -> str:
+    def reduction_rows_per_program(self, kernel, reduction) -> int:
+        return 1
+
+    def vector_reduce(
+        self, operator: str, operand: str, axis: int, *, keep_dims: bool = False
+    ) -> str:
         raise NotImplementedError(
             f"Emitter {type(self).__name__} has no vector reduction syntax."
         )
