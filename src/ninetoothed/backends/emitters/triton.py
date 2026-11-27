@@ -714,8 +714,12 @@ class TritonTarget(EmitterTarget):
 
         if context.reduction_rows_per_program > 1:
             rows = context.reduction_rows_per_program
+            reduction = schedule["reduction"]
             logical_total = common.rewrite_index_math(
-                common.product(schedule["reduction"]["program_shape"]), c_style=False
+                common.product(
+                    (*reduction["program_shape"], *reduction["parallel_shape"])
+                ),
+                c_style=False,
             )
             row_setup = (
                 f"nt_reduction_rows = ({program_id} * {rows} + "

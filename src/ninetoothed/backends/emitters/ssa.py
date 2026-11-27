@@ -237,12 +237,14 @@ def _static_integer(value) -> int | None:
         return None
 
 
-def _reduction_program_domain(schedule, target, reduction_coordinate, *, group=None):
+def _reduction_program_domain(
+    schedule, target, reduction_coordinate, *, group=None, program_index=None
+):
     axes = tuple(str(axis) for axis in schedule.get("value_shape", ()))
     reduction_axis = int(schedule["axis"])
     parallel_shape = tuple(str(axis) for axis in schedule.get("parallel_shape", ()))
     parallel_total = _product(parallel_shape)
-    program_index = target.program_id(0)
+    program_index = target.program_id(0) if program_index is None else program_index
     grouped = bool(group)
     groups = group.get("groups_per_tile", 1) if grouped else 1
     parallel_index = (
@@ -501,6 +503,7 @@ def _render_source(
                 target, f"floor(({target.program_id(0)}) / {groups})"
             )
     elif vector_reduction_program or cooperative_reduction_program:
+        # Batched lanes decode the same logical program indices as single-row CTAs.
         (
             axes,
             total,
@@ -513,10 +516,12 @@ def _render_source(
             target,
             "offsets" if vector_reduction_program else "0",
             group=row_group if group_mapping == "cooperative-loop" else None,
+            program_index=(
+                "nt_reduction_rows" if reduction_rows_per_program > 1 else None
+            ),
         )
 
         if reduction_rows_per_program > 1:
-            outer_index_expr = "nt_reduction_rows"
             grid_total = (
                 f"(({grid_total}) + {reduction_rows_per_program - 1})"
                 f" // {reduction_rows_per_program}"

@@ -42,6 +42,17 @@ def _fixed_row_reduced_arrangement(x, out):
     return x.tile((1, 127)), out.tile((1,))
 
 
+def _windowed_reduction_arrangement(x, out):
+    window = x.pad(((0, 0), (1, 1))).tile((1, 3), strides=(-1, 2), floor_mode=True)
+    window = window.ravel().flatten(end_dim=2).flatten(start_dim=1).tile((13, -1))
+    target = (
+        out.tile((1, 1)).ravel().flatten(end_dim=2).flatten(start_dim=1).tile((13, -1))
+    )
+    target.dtype = target.dtype.squeeze(1)
+
+    return window, target
+
+
 def _column_arrangement(x, out, HEIGHT=HEIGHT):
     return x.tile((HEIGHT, 1)), out.tile((HEIGHT, 1))
 
@@ -124,7 +135,7 @@ def _mixed_outer_reductions(x, y, out_x, out_y):
     out_y = ntl.sum(y, axis=1)  # noqa: F841
 
 
-def _too_wide_sum(x, out):
+def _row_sum(x, out):
     out = ntl.sum(x, axis=1)  # noqa: F841
 
 
@@ -213,6 +224,55 @@ def test_short_row_reduction_masks_tail_blocks(device, dtype):
     torch.testing.assert_close(out[1:-1, 0], x.min(dim=1).values)
     assert out[:, 1].isnan().all()
     assert out[[0, -1], 0].isnan().all()
+
+
+def test_windowed_reduction_retiles_the_flat_row_domain():
+    request = CompileRequest(
+        arrangement=_windowed_reduction_arrangement,
+        application=_row_sum,
+        tensors=(Tensor(shape=(5, 57)), Tensor(shape=(5, 29))),
+        backend="triton",
+        max_num_configs=1,
+    )
+    batched = DEFAULT_COMPILER.compile(request)
+    original = DEFAULT_COMPILER.compile(
+        replace(
+            request,
+            pass_options={
+                "ssa.triton.optimize_schedule": {"batch_tiled_reductions": False}
+            },
+        )
+    )
+
+    assert batched.kernel.ssa.blocks == original.kernel.ssa.blocks
+    assert int(sympy.sympify(original.launch_plan.grid[0].render())) == 156
+    assert int(sympy.sympify(batched.launch_plan.grid[0].render())) == 3
+    assert "axis=1, keep_dims=True" in batched.artifact.primary_source
+
+
+@pytest.mark.parametrize("device", get_available_devices())
+@pytest.mark.parametrize("aot", (False, True))
+def test_windowed_reduction_handles_logical_and_physical_tails(device, aot, tmp_path):
+    kernel = make(
+        _windowed_reduction_arrangement,
+        _row_sum,
+        (Tensor(2, dtype=float32), Tensor(2, dtype=float32)),
+        backend="triton",
+        caller=device if aot else "torch",
+        output_dir=tmp_path,
+        max_num_configs=1,
+    )
+    x = torch.randn((5, 57 * 2), device=device)[:, ::2]
+    storage = torch.full((5, 60), float("nan"), device=device)
+    y = storage[:, 2::2]
+
+    assert "nt_reduction_row_mask" in kernel._artifact.primary_source
+    kernel(x, y)
+
+    expected = torch.nn.functional.pad(x, (1, 1)).unfold(1, 3, 2).sum(-1)
+    torch.testing.assert_close(y, expected)
+    assert storage[:, 0].isnan().all()
+    assert storage[:, 1::2].isnan().all()
 
 
 def test_reduction_domain_selects_triton_row_vector_schedule():
@@ -323,7 +383,7 @@ def test_reduction_domain_selects_triton_row_vector_schedule():
         DEFAULT_COMPILER.compile(
             CompileRequest(
                 arrangement=_too_wide_arrangement,
-                application=_too_wide_sum,
+                application=_row_sum,
                 tensors=(Tensor(shape=(1, TOO_WIDE)), Tensor(shape=(1,))),
                 backend="triton",
             )

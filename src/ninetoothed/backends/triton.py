@@ -161,6 +161,7 @@ class TritonOptimizeSchedule(OptimizeSchedule):
             if reduction.get("mode") == "row-vector":
                 return {
                     "batch_short_reductions": True,
+                    "batch_tiled_reductions": True,
                     "schedule": {"num_warps": (4, 8, 1), "num_stages": 1},
                 }
             return {"schedule": {"num_warps": 4}}

@@ -51,15 +51,28 @@ _OPERATIONS = frozenset(
         "mem.store",
     }
 )
+_TILED_REDUCTION_LAYOUT_OPERATIONS = frozenset(
+    {"flatten", "pad", "ravel", "squeeze", "tile", "unsqueeze"}
+)
 
 
 def short_reduction_row_batch(kernel, reduction):
     """Batch independent, statically short tiles without changing the SSA domain."""
+    optimization = kernel.ssa.metadata.get("optimization", {})
+    single_row_tile = reduction["parallel_shape"] == ("1",)
+
     if (
-        not kernel.ssa.metadata.get("optimization", {}).get("batch_short_reductions")
-        or reduction["axis"] != 1
-        or reduction["parallel_shape"] != ("1",)
+        reduction["axis"] != 1
+        or len(reduction["parallel_shape"]) != 1
+        or not optimization.get(
+            "batch_short_reductions" if single_row_tile else "batch_tiled_reductions"
+        )
     ):
+        return 1
+
+    schedule = kernel.ssa.metadata.get("schedule", {})
+
+    if not single_row_tile and {"row_group", "block_reductions"} & schedule.keys():
         return 1
 
     width = str(reduction["extent"])
@@ -67,9 +80,11 @@ def short_reduction_row_batch(kernel, reduction):
     if not width.isdecimal() or not 2 <= int(width) <= 128:
         return 1
 
-    outer = _static_shape(reduction["program_shape"])
+    logical_shape = _static_shape(
+        (*reduction["program_shape"], *reduction["parallel_shape"])
+    )
 
-    if outer is not None and prod(outer) < 128:
+    if logical_shape is not None and prod(logical_shape) < 128:
         return 1
 
     operations = kernel.ssa.blocks[0].operations
@@ -109,20 +124,41 @@ def short_reduction_row_batch(kernel, reduction):
 
         layout = tensor.layout
 
-        if (
-            layout is None
-            or len(layout.levels) != 1
-            or tensor.jagged_dim is not None
-            or tensor.attrs.get("custom_tiling", True)
-            or tuple(tensor.attrs.get("layout_operations", ())) != ("tile",)
-            or source_rank not in {1, 2}
-            or len(layout.application_shape) != source_rank
-            or layout.application_shape[0].render() != "1"
+        if layout is None or len(layout.levels) != 1 or tensor.jagged_dim is not None:
+            return 1
+
+        layout_ops = set(tensor.attrs.get("layout_operations") or ())
+        custom_tiling = tensor.attrs.get("custom_tiling", True)
+
+        if single_row_tile:
+            if (
+                custom_tiling
+                or layout_ops != {"tile"}
+                or source_rank not in {1, 2}
+                or len(layout.application_shape) != source_rank
+                or layout.application_shape[0].render() != "1"
+            ):
+                return 1
+        elif (
+            "tile" not in layout_ops
+            or layout_ops - _TILED_REDUCTION_LAYOUT_OPERATIONS
+            or len(layout.value_accesses) != 1
+            or len(layout.application_shape) not in {1, 2}
+            or layout.application_shape[0].render() != reduction["parallel_shape"][0]
+            or (
+                tensor.name == store.operands[1]
+                and (custom_tiling or "pad" in layout_ops)
+            )
         ):
             return 1
 
-    # Eight rows fit within 1024 elements even at the maximum eligible width.
-    return 8
+    if single_row_tile:
+        return 8
+
+    # Short windows can use a wider row tile while keeping the block bounded.
+    column_block = 1 << (int(width) - 1).bit_length()
+
+    return min(64, max(8, 256 // column_block))
 
 
 class TritonBlockReductions(Pass):
