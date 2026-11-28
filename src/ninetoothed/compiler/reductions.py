@@ -789,6 +789,14 @@ def _schedule_contract(domains, rejections):
             "emittable": emittable,
         }
 
+    # Reductions that read different source tensors produce different
+    # `program_constraints` (the constraint encodes each tensor's own shape
+    # symbols).  That is a naming difference, not a difference in iteration
+    # domain: the emitter only uses scope/input_shape/axis/result_shape/
+    # program_shapes, and the constraints of the first live domain are used
+    # solely for launch-time shape validation.  Ignoring them here lets
+    # multi-operand losses (triplet/cosine, affine-grid style kernels) use the
+    # fast row-vector schedule instead of scalar fallback.
     keys = {
         (
             domain.scope,
@@ -796,7 +804,6 @@ def _schedule_contract(domains, rejections):
             domain.axis,
             domain.result_shape,
             domain.program_shapes,
-            domain.program_constraints,
         )
         for domain in live_domains
     }
