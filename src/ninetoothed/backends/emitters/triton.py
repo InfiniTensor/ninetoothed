@@ -289,6 +289,14 @@ class TritonTarget(EmitterTarget):
         if name == "block_dot" and len(args) == 2:
             return f"tl.dot({args[0]}, {args[1]})"
 
+        # Parallel prefix scan.  ``axis`` is an integer operand so callers can
+        # still pass it explicitly; for the common last-axis case a single
+        # operand scans the whole tile.  The add combiner is emitted as a
+        # module-level @triton.jit helper (see _ASSOCIATIVE_SCAN).
+        if name == "associative_scan":
+            axis = args[1] if len(args) > 1 else -1
+            return f"tl.associative_scan({args[0]}, axis={axis}, combine_fn=_nt_add)"
+
         if name == "expm1":
             return f"({self.call('exp', args)} - 1.0)"
 
@@ -620,7 +628,13 @@ class TritonTarget(EmitterTarget):
             and _simple_flat_elementwise_kernel(kernel)
             else 256
         )
-        block_size = int(target_metadata.get("triton_block_size", default_block))
+        requested_block = kernel.compiler_options.get("block_size")
+
+        block_size = int(
+            requested_block
+            if requested_block is not None
+            else target_metadata.get("triton_block_size", default_block)
+        )
 
         if block_size < 1 or block_size & (block_size - 1):
             raise ValueError("Triton block size must be a positive power of two.")
@@ -815,6 +829,7 @@ from triton.language.extra import libdevice
 {_CAST_LIKE if "_nt_cast_like(" in body or "_nt_exp_input(" in body else ""}
 {_EXP_INPUT if "_nt_exp_input(" in body else ""}
 {_VECTOR_ELEMENT if "_nt_vector_element(" in body else ""}
+{_ASSOCIATIVE_SCAN if "_nt_add" in body else ""}
 
 @triton.jit
 def {kernel.kernel_name}_kernel(
@@ -903,6 +918,14 @@ def _nt_vector_element(value, index):
         return selected.to(value.dtype)
     return selected.to(value.dtype, bitcast=True)
 
+"""
+
+
+_ASSOCIATIVE_SCAN = """
+
+@triton.jit
+def _nt_add(left, right):
+    return left + right
 """
 
 

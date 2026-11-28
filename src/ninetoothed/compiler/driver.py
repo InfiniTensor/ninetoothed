@@ -47,6 +47,7 @@ class CompileRequest:
     num_warps: int | tuple[int, ...] | None = None
     num_stages: int | tuple[int, ...] | None = None
     max_num_configs: int | None = None
+    block_size: int | None = None
     pipeline: Any | None = None
     pass_options: Mapping[str, Mapping[str, Any]] | None = None
     backend_options: Mapping[str, Any] | None = None
@@ -205,6 +206,7 @@ def make(
     num_warps=None,
     num_stages=None,
     max_num_configs=None,
+    block_size=None,
     pipeline=None,
     pass_options=None,
     **backend_options,
@@ -225,6 +227,7 @@ def make(
             num_warps=num_warps,
             num_stages=num_stages,
             max_num_configs=max_num_configs,
+            block_size=block_size,
             pipeline=pipeline,
             pass_options=pass_options,
             backend_options=backend_options,
@@ -248,6 +251,7 @@ def lower(
     num_warps: int | tuple[int, ...] | None = None,
     num_stages: int | tuple[int, ...] | None = None,
     max_num_configs: int | None = None,
+    block_size: int | None = None,
     pipeline: Any | None = None,
     pass_options: Mapping[str, Mapping[str, Any]] | None = None,
     write: bool = False,
@@ -267,6 +271,7 @@ def lower(
             num_warps=num_warps,
             num_stages=num_stages,
             max_num_configs=max_num_configs,
+            block_size=block_size,
             pipeline=pipeline,
             pass_options=pass_options,
             backend_options=backend_options,
@@ -342,6 +347,7 @@ def _compile_kernel(request: CompileRequest, *, module: FrontendModule) -> Compi
             "num_warps": request.num_warps,
             "num_stages": request.num_stages,
             "max_num_configs": request.max_num_configs,
+            "block_size": request.block_size,
             "ssa_pass_pipeline": request.pipeline,
             "ssa_pass_options": dict(request.pass_options or {}),
             "backend_options": backend_options,

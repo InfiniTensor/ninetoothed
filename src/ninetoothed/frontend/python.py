@@ -1685,6 +1685,26 @@ class _ApplicationSSABuilder:
                 result_type=_math_result_type(name, operands),
             )
 
+        if name == "associative_scan":
+            # The scan axis is a compile-time layout property; keeping it in
+            # attrs (rather than an SSA operand) lets backends emit a literal
+            # constexpr axis, which Triton requires.
+            axis = -1
+
+            if len(node.args) > 1 and isinstance(node.args[1], ast.Constant):
+                value = node.args[1].value
+
+                if type(value) is int:
+                    axis = value
+
+            return self._emit(
+                operations,
+                "call.associative_scan",
+                operands=(operands[0].name,),
+                attrs={"callee": _unparse(node.func), "axis": axis},
+                result_type=operands[0].type,
+            )
+
         if isinstance(node.func, ast.Attribute) and _is_namespace_ref(node.func.value):
             result_type = operands[0].type if operands else ssa.Type(kind="tensor")
 

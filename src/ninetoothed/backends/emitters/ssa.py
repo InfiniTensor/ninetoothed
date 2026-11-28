@@ -2430,6 +2430,11 @@ def _render_unchecked_scalar_expr(
 
     name = opcode.split(".", 1)[1]
 
+    if opcode == "call.associative_scan":
+        axis = int(op.attrs.get("axis", -1))
+
+        return f"tl.associative_scan({args[0]}, axis={axis}, combine_fn=_nt_add)"
+
     if opcode.startswith(("math.", "call.")):
         if target.vector_value_semantics and "libdevice." in str(
             op.attrs.get("callee", "")
