@@ -1246,3 +1246,18 @@ def test_auto_tuner_retries_transient_candidate_failures(tmp_path, monkeypatch):
     )
     assert second(1) == 4
     assert len(benchmarked) == 2
+
+
+def test_triton_selection_survives_evicted_prepared_calls():
+    launch, tuner, _, calls = _runtime_fixture()
+
+    # Each call passes a fresh tensor that dies right after it, which evicts
+    # the prepared launch; the tuning selection must still be reused.
+    for _ in range(4):
+        tensor = _FakeTensor((4,))
+        assert launch(tensor) is tensor
+        calls.clear()
+        del tensor
+        gc.collect()
+
+    assert tuner.calls == 1

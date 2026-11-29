@@ -357,7 +357,17 @@ def _triton_prepare_invocation(function, kernel):
         source = (
             "def invoke(_args, _kwargs):\n    _function(" + ", ".join(expressions) + ")"
         )
-        exec(compile(source, "<ninetoothed-triton-invocation>", "exec"), namespace)
+        code = _INVOCATION_CODE.get(source)
+
+        if code is None:
+            if len(_INVOCATION_CODE) >= 1024:
+                _INVOCATION_CODE.clear()
+
+            code = _INVOCATION_CODE[source] = compile(
+                source, "<ninetoothed-triton-invocation>", "exec"
+            )
+
+        exec(code, namespace)
 
         return namespace["invoke"]
 
@@ -505,6 +515,7 @@ def _tuned_runtime_launch(
     validate_bindings=None,
 ):
     from ninetoothed.compiler.runtime import (
+        _VERIFIED_RUNTIME_CALL_CACHE_SIZE,
         _arm_prepared_runtime_launch,
         _empty_launch,
         _first_output,
@@ -516,6 +527,12 @@ def _tuned_runtime_launch(
     active_identity = None
     active = None
     prepared_calls = {}
+    # Prepared launches are evicted as soon as an argument tensor dies, which
+    # happens on every call when the caller allocates its output or passes a
+    # temporary view.  Keep the tuning selection itself independently so that
+    # such calls prepare once instead of re-entering the tuner and preparing
+    # a second time.
+    selections = {}
 
     def evict(identity, token):
         nonlocal active, active_identity
@@ -536,6 +553,14 @@ def _tuned_runtime_launch(
 
     def record(selected):
         handle._selected_tuning_candidate = candidates_by_launch[selected]
+
+    def select(selection_key, selected):
+        selections.pop(selection_key, None)
+
+        if len(selections) >= _VERIFIED_RUNTIME_CALL_CACHE_SIZE:
+            selections.pop(next(iter(selections)))
+
+        selections[selection_key] = selected
 
     def remember(identity, selection_key, selected, prepared):
         token = object()
@@ -621,6 +646,9 @@ def _tuned_runtime_launch(
         if selected is None and cached is not None and cached[0] == selection_key:
             selected = cached[1]
 
+        if selected is None:
+            selected = selections.get(selection_key)
+
         if selected is None and alias_signature:
             selected = tuner._funcs[0]
 
@@ -652,6 +680,7 @@ def _tuned_runtime_launch(
         if selected is None:
             result = tuner(*args, **kwargs)
             selected = tuner._best_func[key]
+            select(selection_key, selected)
             record(selected)
 
             try:
@@ -750,6 +779,11 @@ def _runtime_binding_validator(compilation):
             validator(public)
 
     return validate
+
+
+# Compiled direct-invocation stubs keyed by their source; the source only
+# names namespace slots, so the same code object serves every launch.
+_INVOCATION_CODE = {}
 
 
 class RowVectorExtentError(ValueError):
