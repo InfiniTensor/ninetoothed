@@ -302,6 +302,24 @@ class Canonicalize(Pass):
         )
 
 
+class EliminateCommonSubexpressions(Pass):
+    """Merge pure SSA operations that recompute an identical value."""
+
+    name = "ssa.cse"
+    category = HARDWARE_INDEPENDENT
+    phase = "canonicalization"
+
+    def run(self, program: ssa.Program, context: Context) -> ssa.Program:
+        from ninetoothed.compiler.cse import eliminate_common_subexpressions
+
+        program, removed = eliminate_common_subexpressions(program)
+
+        if removed:
+            ssa.verify_program(program)
+
+        return _with_metadata(program, cse_removed=removed)
+
+
 def program_facts(program, name):
     """Read a fact only from the SSA snapshot that established it."""
     facts = program.facts
@@ -464,7 +482,18 @@ class AnalyzeEffects(Pass):
         reductions = sum(1 for opcode in opcodes if opcode.startswith("reduce."))
         loops = sum(1 for opcode in opcodes if opcode == "scf.for")
         dot_input_dtypes = _linalg_input_dtypes(program)
-        reduction_analysis = analyze_reductions(program, context.tensors)
+        reduction_analysis = analyze_reductions(
+            program,
+            context.tensors,
+            # Only the checked Torch/Triton launch path validates symbolic
+            # store shapes before each launch (and falls back to a scalar
+            # kernel for rows wider than the vector limit).
+            runtime_shape_checks=context.backend == "triton"
+            and context.kernel_metadata.get("caller") == "torch"
+            and _pass_options(context, self.name).get(
+                "symbolic_store_row_vector", True
+            ),
+        )
         layout_transfer = analyze_layout_transfer(program, context.tensors)
 
         program = _with_metadata(
@@ -778,6 +807,7 @@ def create_default_registry() -> Registry:
 
     registry = Registry()
     registry.register(Canonicalize, tags=("generic", "required"))
+    registry.register(EliminateCommonSubexpressions, tags=("generic", "optimization"))
     registry.register(AnalyzeEffects, tags=("generic", "analysis", "required"))
     registry.register(SelectSchedule, tags=("schedule",))
     registry.register(GroupReductionRows, tags=("schedule", "reduction"))

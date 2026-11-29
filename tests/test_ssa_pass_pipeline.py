@@ -85,6 +85,7 @@ class TestPipeline:
         )
         assert tuple(lowered.metadata["pass_trace"]) == (
             "ssa.canonicalize",
+            "ssa.cse",
             "ssa.analyze_effects",
             "ssa.select_schedule",
             "ssa.cuda.optimize_schedule",

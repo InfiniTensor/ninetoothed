@@ -203,6 +203,13 @@ def _materialize(compilation):
             validate_bindings,
         )
 
+    reduction = (
+        getattr(artifact, "metadata", {}).get("ssa_schedule", {}).get("reduction", {})
+    )
+
+    if reduction.get("mode") == "row-vector" and reduction.get("shape_constraints"):
+        handle._launch = _scalar_fallback_launch(compilation, handle._launch)
+
     return handle
 
 
@@ -745,6 +752,46 @@ def _runtime_binding_validator(compilation):
     return validate
 
 
+class RowVectorExtentError(ValueError):
+    """A row-vector reduction extent exceeds the backend vector limit."""
+
+
+def _scalar_fallback_launch(compilation, primary):
+    """Dispatch rows too wide for a relaxed row-vector schedule to a fallback.
+
+    Row-vector schedules accepted only because their store shapes are checked
+    at launch (``shape_constraints``) replaced a scalar-fallback schedule that
+    had no width limit, so keep that behavior for very wide rows by compiling
+    the scalar-fallback variant on first use.
+    """
+    fallback = None
+
+    def launch(*args, **kwargs):
+        nonlocal fallback
+
+        try:
+            return primary(*args, **kwargs)
+        except RowVectorExtentError:
+            if fallback is None:
+                from ninetoothed.compiler.driver import DEFAULT_COMPILER
+
+                request = compilation.request
+                options = {
+                    name: dict(value)
+                    for name, value in dict(request.pass_options or {}).items()
+                }
+                options.setdefault("ssa.analyze_effects", {})[
+                    "symbolic_store_row_vector"
+                ] = False
+                fallback = DEFAULT_COMPILER.materialize(
+                    replace(request, pass_options=options), mode="jit"
+                )
+
+            return fallback(*args, **kwargs)
+
+    return launch
+
+
 def _runtime_vector_validator(compilation):
     metadata = getattr(compilation.artifact, "metadata", {})
     limit = metadata.get("vector_numel_limit")
@@ -764,11 +811,18 @@ def _runtime_vector_validator(compilation):
         )
         for actual, expected in reduction.get("program_constraints", ())
     )
+    shape_constraints = tuple(
+        (
+            tuple(sympy.sympify(str(value)) for value in actual),
+            tuple(sympy.sympify(str(value)) for value in expected),
+        )
+        for actual, expected in reduction.get("shape_constraints", ())
+    )
     expressions = (
         extent_expression,
         *(
             expression
-            for constraint in program_constraints
+            for constraint in program_constraints + shape_constraints
             for shape in constraint
             for expression in shape
         ),
@@ -815,7 +869,7 @@ def _runtime_vector_validator(compilation):
 
         if limit is not None and extent > limit:
             block = 1 << (extent - 1).bit_length()
-            raise ValueError(
+            raise RowVectorExtentError(
                 f"Triton row-vector reduction extent {extent} requires "
                 f"BLOCK={block}, exceeding the backend tensor numel limit "
                 f"{limit}; hierarchical reduction is not implemented."
@@ -835,6 +889,17 @@ def _runtime_vector_validator(compilation):
                 raise ValueError(
                     "Triton row-vector reduction operand and output program "
                     "domains do not match; separate kernels are required."
+                )
+
+        for stored, target in shape_constraints:
+            stored_dims = tuple(resolve(expression) for expression in stored)
+            target_dims = tuple(resolve(expression) for expression in target)
+
+            if stored_dims != target_dims:
+                raise ValueError(
+                    "Triton row-vector reduction stores a value of shape "
+                    f"{stored_dims} into an output tile of shape {target_dims}; "
+                    "the value and output tiles do not match."
                 )
 
         last_values = values
