@@ -844,13 +844,16 @@ def _runtime_vector_validator(compilation):
 
     from ninetoothed.compiler.runtime import _binding_value
 
-    last_values = None
+    # Auto-tuning candidates bind different meta values (for example block
+    # sizes), so remember every validated binding instead of only the last
+    # one; re-running the symbolic checks on each launch dominated the host
+    # time of small kernels.
+    validated = set()
 
     def validate(public):
-        nonlocal last_values
         values = tuple(_binding_value(binding, public) for _symbol, binding in symbols)
 
-        if values == last_values:
+        if values in validated:
             return
 
         substitutions = {
@@ -902,7 +905,10 @@ def _runtime_vector_validator(compilation):
                     "the value and output tiles do not match."
                 )
 
-        last_values = values
+        if len(validated) >= 64:
+            validated.clear()
+
+        validated.add(values)
 
     return validate
 

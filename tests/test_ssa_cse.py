@@ -302,3 +302,27 @@ def test_rows_wider_than_the_vector_limit_use_the_scalar_fallback():
     kernel(x, out)
 
     torch.testing.assert_close(out, torch.softmax(x, dim=1), atol=1e-6, rtol=1e-4)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_row_vector_launch_checks_are_cached_across_tuning_candidates(monkeypatch):
+    import sympy
+
+    kernel = _row_kernel(_softmax, "cse_softmax_cached_checks")
+    x = torch.randn(64, 32, device="cuda")
+    out = torch.empty_like(x)
+
+    for _ in range(3):
+        kernel(x, out)
+
+    calls = []
+    original = sympy.Basic.subs
+    monkeypatch.setattr(
+        sympy.Basic, "subs", lambda *a, **k: calls.append(1) or original(*a, **k)
+    )
+
+    for _ in range(5):
+        kernel(x, out)
+
+    assert not calls
+    torch.testing.assert_close(out, torch.softmax(x, dim=1))
