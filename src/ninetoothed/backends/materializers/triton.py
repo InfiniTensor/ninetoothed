@@ -521,7 +521,9 @@ def _tuned_runtime_launch(
         _first_output,
         _public_values,
         _remember_verified_runtime_call,
+        _reusable_layout_launch,
         _runtime_call_identity,
+        _runtime_layout_key,
     )
 
     active_identity = None
@@ -533,6 +535,23 @@ def _tuned_runtime_launch(
     # such calls prepare once instead of re-entering the tuner and preparing
     # a second time.
     selections = {}
+    layouts = {}
+
+    def remember_layout(layout, selected, prepared):
+        if layout is None:
+            return
+
+        reusable = _reusable_layout_launch(prepared)
+
+        if reusable is None:
+            return
+
+        layouts.pop(layout, None)
+
+        if len(layouts) >= _VERIFIED_RUNTIME_CALL_CACHE_SIZE:
+            layouts.pop(next(iter(layouts)))
+
+        layouts[layout] = (selected, reusable)
 
     def evict(identity, token):
         nonlocal active, active_identity
@@ -617,6 +636,18 @@ def _tuned_runtime_launch(
 
             return cached[1]._ninetoothed_invoke_prepared(cached[2], args, kwargs)
 
+        layout = _runtime_layout_key(args, kwargs)
+        reuse = layouts.get(layout) if layout is not None else None
+
+        if reuse is not None:
+            # Same shapes, strides, dtypes, devices, scalars and aliasing as
+            # an earlier call: validation and launch planning would produce
+            # the same result, so replay the prepared static invocation with
+            # the current tensors.
+            record(reuse[0])
+
+            return reuse[0]._ninetoothed_invoke_prepared(reuse[1], args, kwargs)
+
         public = _public_values(
             compilation.launch_abi,
             args,
@@ -672,6 +703,7 @@ def _tuned_runtime_launch(
                     selected,
                     prepared,
                 )
+                remember_layout(layout, selected, prepared)
 
             record(selected)
 
@@ -689,6 +721,7 @@ def _tuned_runtime_launch(
                 return result
 
             remember_best_effort(identity, selection_key, selected, prepared)
+            remember_layout(layout, selected, prepared)
 
             return result
 
@@ -707,6 +740,7 @@ def _tuned_runtime_launch(
         )
         record(selected)
         remember_best_effort(identity, selection_key, selected, prepared)
+        remember_layout(layout, selected, prepared)
 
         return result
 

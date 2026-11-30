@@ -973,10 +973,98 @@ def _arm_prepared_runtime_launch(prepared, callback, token):
     )
 
 
+def _runtime_layout_key(args, kwargs):
+    """Return a key shared by calls that differ only in their data pointers.
+
+    Tensors contribute type, shape, stride, dtype and device; other values
+    their type and literal key.  The memory-overlap pattern between tensor
+    arguments is part of the key so that aliasing calls never reuse a
+    non-aliasing launch (or vice versa).  ``None`` means "do not reuse".
+    """
+    parts = []
+    spans = []
+
+    for value in (*args, *kwargs.values()):
+        shape = getattr(value, "shape", None)
+
+        if shape is not None and hasattr(value, "dtype"):
+            # Nested/jagged tensors carry symbolic sizes and owner offsets;
+            # leave them to the fully verified path.
+            if getattr(value, "is_nested", False):
+                return None
+
+            try:
+                shape = tuple(int(size) for size in shape)
+                stride = tuple(int(step) for step in value.stride())
+                start = int(value.data_ptr())
+                itemsize = int(value.element_size())
+            except Exception:  # noqa: BLE001
+                return None
+
+            if not shape or any(step < 0 for step in stride):
+                return None
+
+            extent = (
+                0
+                if any(size == 0 for size in shape)
+                else (sum((size - 1) * step for size, step in zip(shape, stride)) + 1)
+                * itemsize
+            )
+            parts.append((type(value), shape, stride, value.dtype, value.device))
+            spans.append((start, start + extent))
+            continue
+
+        if not _is_cacheable_runtime_literal(value):
+            return None
+
+        parts.append((type(value), _runtime_literal_key(value)))
+
+    overlaps = tuple(
+        (first, second)
+        for first in range(len(spans))
+        for second in range(first + 1, len(spans))
+        if spans[first][0] < spans[second][1] and spans[second][0] < spans[first][1]
+    )
+
+    return len(args), tuple(kwargs), tuple(parts), overlaps
+
+
+def _reusable_layout_launch(prepared):
+    """Strip a prepared launch to what a pointer-independent replay needs."""
+    plan = prepared.invocation_plan
+
+    if (
+        prepared.empty
+        or plan is None
+        or getattr(plan, "requires_values", True)
+        or prepared.binding_plan is None
+        or prepared.binding_plan.jagged_owners
+    ):
+        return None
+
+    # Static invocations read every tensor from the current call; drop the
+    # binding plan and owner references so no previous tensor is retained.
+    return replace(prepared, binding_plan=None, owner_refs=None, cache_token=None)
+
+
 def _verified_runtime_launch(launch):
     active_identity = None
     active = None
     prepared_calls = {}
+    layouts = {}
+
+    def remember_layout(layout, prepared):
+        reusable = None if layout is None else _reusable_layout_launch(prepared)
+
+        if reusable is None:
+            return
+
+        layouts.pop(layout, None)
+
+        if len(layouts) >= _VERIFIED_RUNTIME_CALL_CACHE_SIZE:
+            layouts.pop(next(iter(layouts)))
+
+        layouts[layout] = reusable
 
     def evict(identity, token):
         nonlocal active, active_identity
@@ -1052,7 +1140,14 @@ def _verified_runtime_launch(launch):
 
             return cached.invoker(cached, args, kwargs)
 
+        layout = _runtime_layout_key(args, kwargs)
+        reuse = layouts.get(layout) if layout is not None else None
+
+        if reuse is not None:
+            return reuse.invoker(reuse, args, kwargs)
+
         prepared = launch._ninetoothed_prepare(args, kwargs)
+        remember_layout(layout, prepared)
         cached_prepared = remember(
             _two_tensor_call_identity(prepared.guard.two_tensor_state)
             if prepared.guard.two_tensor_state is not None

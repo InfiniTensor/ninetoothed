@@ -1,0 +1,97 @@
+import pytest
+import torch
+
+import ninetoothed
+import ninetoothed.compiler.runtime as runtime
+from ninetoothed import Tensor, block_size
+
+BLOCK = block_size()
+
+
+def _arrangement(x, y, out):
+    return x.tile((BLOCK,)), y.tile((BLOCK,)), out.tile((BLOCK,))
+
+
+def _add(x, y, out):
+    out = x + y  # noqa: F841
+
+
+def _kernel(name):
+    return ninetoothed.make(
+        _arrangement, _add, (Tensor(1), Tensor(1), Tensor(1)), kernel_name=name
+    )
+
+
+def _count_prepares(monkeypatch):
+    counter = []
+    original = runtime._bound_values
+
+    def counted(*args, **kwargs):
+        counter.append(1)
+
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(runtime, "_bound_values", counted)
+
+    return counter
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_fresh_outputs_and_slices_reuse_the_prepared_launch(monkeypatch):
+    kernel = _kernel("layout_reuse_slices")
+    x = torch.randn(4, 1000, device="cuda")
+    y = torch.randn(4, 1000, device="cuda")
+    kernel(x[0], y[0], torch.empty(1000, device="cuda"))
+    prepares = _count_prepares(monkeypatch)
+
+    for _ in range(3):
+        for row in range(4):
+            out = torch.empty(1000, device="cuda")
+            kernel(x[row], y[row], out)
+            torch.testing.assert_close(out, x[row] + y[row])
+
+    assert not prepares
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_aliasing_and_strides_are_part_of_the_layout():
+    kernel = _kernel("layout_reuse_alias")
+    x = torch.randn(1024, device="cuda")
+    y = torch.randn(1024, device="cuda")
+
+    out = torch.empty_like(x)
+    kernel(x, y, out)
+    torch.testing.assert_close(out, x + y)
+
+    # Same shapes, strides and dtypes, but the output now aliases an input.
+    expected = x + y
+    kernel(x, y, x)
+    torch.testing.assert_close(x, expected)
+
+    # Same shape with a different stride must not replay the contiguous plan.
+    wide = torch.randn(1024, 2, device="cuda")
+    out = torch.empty(1024, device="cuda")
+    kernel(wide[:, 1], y, out)
+    torch.testing.assert_close(out, wide[:, 1] + y)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_scalar_arguments_are_part_of_the_layout():
+    def arrangement(x, out, scale):
+        return x.tile((BLOCK,)), out.tile((BLOCK,)), scale
+
+    def application(x, out, scale):
+        out = x * scale  # noqa: F841
+
+    kernel = ninetoothed.make(
+        arrangement,
+        application,
+        (Tensor(1), Tensor(1), Tensor(0, constexpr=True)),
+        kernel_name="layout_reuse_scalar",
+    )
+    x = torch.randn(1024, device="cuda")
+
+    for value in (2, 3, 2):
+        out = torch.empty_like(x)
+        kernel(x, out, value)
+        torch.testing.assert_close(out, x * value)
