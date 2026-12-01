@@ -174,13 +174,19 @@ def test_compiled_replay_checks_alignment_and_uses_current_stream(monkeypatch):
     torch.cuda.synchronize()
 
     streams = []
-    launch = CudaLauncher.__call__
+    init = CudaLauncher.__init__
 
-    def launched(self, gx, gy, gz, stream, *args):
-        streams.append(stream)
-        return launch(self, gx, gy, gz, stream, *args)
+    def traced_launcher(self, *args):
+        init(self, *args)
+        launch = self.launch
 
-    monkeypatch.setattr(CudaLauncher, "__call__", launched)
+        def launched(gx, gy, gz, stream, *args):
+            streams.append(stream)
+            return launch(gx, gy, gz, stream, *args)
+
+        self.launch = launched
+
+    monkeypatch.setattr(CudaLauncher, "__init__", traced_launcher)
     runs = []
     run = kernel._kernel.run
 

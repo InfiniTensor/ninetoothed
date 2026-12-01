@@ -175,14 +175,15 @@ def _jit_matrix_layout(compilation):
             lineno = arg.end_lineno - 1
             line = lines[lineno].encode("utf-8")
             end = arg.end_col_offset
-            lines[lineno] = (line[:end] + b": tl.constexpr" + line[end:]).decode("utf-8")
+            lines[lineno] = (line[:end] + b": tl.constexpr" + line[end:]).decode(
+                "utf-8"
+            )
 
     # The canonical dynamic AOT source is untouched; JIT keys include the new
     # source bytes and keep these autotuning results separate.
     artifact = replace(
         artifact,
-        sources=dict(artifact.sources)
-        | {artifact.primary_source_name: "".join(lines)},
+        sources=dict(artifact.sources) | {artifact.primary_source_name: "".join(lines)},
     )
     return replace(compilation, artifact=artifact)
 
@@ -334,6 +335,47 @@ def _candidate_launch(compilation, launch, kernel, candidate, validate_bindings)
     )
 
 
+def _bind_compiled_triton_launcher(compiled, grid):
+    from triton.backends.nvidia.driver import CudaLauncher
+
+    launcher = compiled.run
+    if (
+        type(launcher) is not CudaLauncher
+        or launcher.global_scratch_size
+        or launcher.profile_scratch_size
+    ):
+        return compiled[grid]
+
+    gx, gy, gz = grid
+    launch = launcher.launch
+    function = compiled.function
+    metadata = compiled.packed_metadata
+    cooperative_grid = launcher.launch_cooperative_grid
+    pdl = launcher.launch_pdl
+
+    def run(*args, stream):
+        # Keep the CUDA launcher (including its device-pointer validation).
+        # No scratch allocation or launch-hook metadata is needed on this path.
+        launch(
+            gx,
+            gy,
+            gz,
+            stream,
+            function,
+            cooperative_grid,
+            pdl,
+            None,
+            None,
+            metadata,
+            None,
+            None,
+            None,
+            *args,
+        )
+
+    return run
+
+
 def _cached_triton_runner(kernel, grid, kwargs, tail, tensor_args):
     """Replay a concrete Triton 3.5.1 CUDA specialization on its current stream."""
     from triton import knobs
@@ -349,13 +391,15 @@ def _cached_triton_runner(kernel, grid, kwargs, tail, tensor_args):
         return kernel.run(*args, grid=grid, warmup=False, **kwargs)
 
     def run(*args):
+        enter_hook = knobs.launch_enter_hook
+        exit_hook = knobs.launch_exit_hook
         if (
             driver.active is not cuda
             or kernel.pre_run_hooks
             or kernel.debug
             or knobs.debug
-            or knobs.launch_enter_hook.calls
-            or knobs.launch_exit_hook.calls
+            or getattr(enter_hook, "calls", enter_hook)
+            or getattr(exit_hook, "calls", exit_hook)
         ):
             return run_jit(args)
 
@@ -386,7 +430,10 @@ def _cached_triton_runner(kernel, grid, kwargs, tail, tensor_args):
                 compiled = compiled.result()
             if len(variants) >= 8:
                 variants.pop(next(iter(variants)))
-            variants[key] = (kernel.hash, compiled[compiled_grid])
+            variants[key] = (
+                kernel.hash,
+                _bind_compiled_triton_launcher(compiled, compiled_grid),
+            )
         return None
 
     return run
@@ -431,7 +478,7 @@ def _prepare_cached_triton_runner(kernel, grid, args, kwargs, tensor_indices):
         *args, **{name: value for name, value in kwargs.items() if name in params}
     )
     bound.apply_defaults()
-    tail = tuple(bound.arguments.values())[len(args):]
+    tail = tuple(bound.arguments.values())[len(args) :]
     return _cached_triton_runner(kernel, grid, kwargs, tail, tuple(tensors))
 
 
@@ -632,7 +679,8 @@ def _triton_prepare_invocation(function, kernel):
                 args,
                 kwargs,
                 tuple(
-                    index for index, value in enumerate(planned_args)
+                    index
+                    for index, value in enumerate(planned_args)
                     if isinstance(value, CallRef)
                 ),
             )
