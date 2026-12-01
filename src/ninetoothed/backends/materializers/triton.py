@@ -936,16 +936,6 @@ def _runtime_vector_validator(compilation):
                 raise ValueError(f"Unresolved Triton row-vector symbols: {names}.")
             return int(resolved)
 
-        extent = resolve(extent_expression)
-
-        if limit is not None and extent > limit:
-            block = 1 << (extent - 1).bit_length()
-            raise RowVectorExtentError(
-                f"Triton row-vector reduction extent {extent} requires "
-                f"BLOCK={block}, exceeding the backend tensor numel limit "
-                f"{limit}; hierarchical reduction is not implemented."
-            )
-
         for actual, expected in program_constraints:
             actual_total = 1
             expected_total = 1
@@ -972,6 +962,16 @@ def _runtime_vector_validator(compilation):
                     f"{stored_dims} into an output tile of shape {target_dims}; "
                     "the value and output tiles do not match."
                 )
+
+        extent = resolve(extent_expression)
+
+        if limit is not None and extent > limit:
+            block = 1 << (extent - 1).bit_length()
+            raise RowVectorExtentError(
+                f"Triton row-vector reduction extent {extent} requires "
+                f"BLOCK={block}, exceeding the backend tensor numel limit "
+                f"{limit}; hierarchical reduction is not implemented."
+            )
 
         if len(validated) >= 64:
             validated.clear()

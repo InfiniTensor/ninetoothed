@@ -325,6 +325,21 @@ def test_rows_wider_than_the_vector_limit_use_the_scalar_fallback():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("output_shape", [(2, 1), (1, (1 << 20) + 1)])
+def test_wide_rows_validate_output_before_scalar_fallback(monkeypatch, output_shape):
+    from ninetoothed.compiler.driver import DEFAULT_COMPILER
+
+    kernel = _row_kernel(_softmax, "cse_wide_shape_guard")
+    x = torch.empty(2, (1 << 20) + 1, device="cuda")
+    out = torch.empty(output_shape, device="cuda")
+    monkeypatch.setattr(
+        DEFAULT_COMPILER, "materialize", lambda *a, **kw: pytest.fail("entered fallback")
+    )
+    with pytest.raises(ValueError, match="do not match"):
+        kernel(x, out)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_row_vector_launch_checks_are_cached_across_tuning_candidates(monkeypatch):
     import sympy
 
