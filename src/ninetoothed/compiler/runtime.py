@@ -1035,8 +1035,7 @@ def _reusable_layout_launch(prepared):
 
     if (
         prepared.empty
-        or plan is None
-        or getattr(plan, "requires_values", True)
+        or not getattr(plan, "reusable_by_layout", False)
         or prepared.binding_plan is None
         or prepared.binding_plan.jagged_owners
         or any(

@@ -309,6 +309,10 @@ def _triton_prepare_invocation(function, kernel):
         call: object
         requires_values: bool
 
+        @property
+        def reusable_by_layout(self):
+            return not self.requires_values
+
         def __call__(self, values, args, kwargs):
             if self.requires_values:
                 self.call.invoke(values, args, kwargs)

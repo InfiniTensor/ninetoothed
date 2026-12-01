@@ -37,6 +37,29 @@ def _count_prepares(monkeypatch):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_native_static_launch_does_not_replay_old_pointers():
+    from ninetoothed.backends.materializers.cuda import _cuda_wrapper
+    from ninetoothed.ir import LaunchABI, LaunchBinding
+
+    abi = LaunchABI(
+        public_args=("x",),
+        kernel_args=(LaunchBinding(name="x", kind="tensor", source="x"),),
+    )
+    addresses = []
+
+    def record(pointer, stream):
+        addresses.append(pointer.value)
+        return 0
+
+    launch = _cuda_wrapper(record, abi, ())
+    first = torch.empty(8, device="cuda")
+    second = torch.empty_like(first)
+    launch(first)
+    launch(second)
+    assert addresses == [first.data_ptr(), second.data_ptr()]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_fresh_outputs_and_slices_reuse_the_prepared_launch(monkeypatch):
     kernel = _kernel("layout_reuse_slices")
     x = torch.randn(4, 1000, device="cuda")
