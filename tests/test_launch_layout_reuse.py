@@ -60,6 +60,19 @@ def test_recent_layout_guard_matches_fresh_views_and_checks_aliases():
     assert not alias_matches((x, storage[::2]), {})
 
 
+def test_recent_layout_declines_tensor_without_accessible_storage():
+    x = torch.empty(4)
+    guard = runtime._layout_replay_guard(runtime._runtime_layout_key((x,), {}), (x,), {})
+
+    def check(row):
+        assert type(row) is torch.Tensor
+        assert runtime._runtime_layout_key((row,), {}) is None
+        assert not guard((row,), {})
+        return row
+
+    torch.vmap(check)(torch.empty(2, 4))
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_native_static_launch_does_not_replay_old_pointers():
     from ninetoothed.backends.materializers.cuda import _cuda_wrapper
