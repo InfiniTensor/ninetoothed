@@ -128,6 +128,21 @@ def test_memory_reads_are_not_merged_across_stores():
     ]
 
 
+def test_opaque_external_call_invalidates_memory_dependent_expressions():
+    update = _op("call.update", ("x",), "%updated", callee="extension.update")
+    program = replace(
+        _program(
+            _op("arith.add", ("x", "y"), "%before"),
+            update,
+            _op("arith.add", ("x", "y"), "%after"),
+        ),
+        metadata={"external_calls": ((update.opcode, update.attrs["callee"], 1),)},
+    )
+    ssa.verify_program(program, strict_types=True)
+    optimized, _ = eliminate_common_subexpressions(program)
+    assert _ops(optimized) == _ops(program)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_reads_after_writing_back_a_parameter_see_the_new_value():
     def arrangement(x, y):

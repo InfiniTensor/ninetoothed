@@ -68,7 +68,8 @@ def _may_write(operation: ssa.Operation) -> bool:
     if opcode.startswith("mem.") and opcode not in _READ_ONLY_MEMORY:
         return True
 
-    if "atomic" in opcode:
+    # External calls declare arity, not memory effects.
+    if opcode.startswith("call.") or "atomic" in opcode:
         return True
 
     return any(
