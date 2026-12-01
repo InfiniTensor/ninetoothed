@@ -921,7 +921,10 @@ def _runtime_vector_validator(compilation):
     validated = set()
 
     def validate(public):
-        values = tuple(_binding_value(binding, public) for _symbol, binding in symbols)
+        bound = (_binding_value(binding, public) for _symbol, binding in symbols)
+        values = tuple(
+            value.item() if hasattr(value, "item") else value for value in bound
+        )
 
         if values in validated:
             return

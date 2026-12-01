@@ -1261,3 +1261,31 @@ def test_triton_selection_survives_evicted_prepared_calls():
         gc.collect()
 
     assert tuner.calls == 1
+
+
+def test_row_vector_validator_does_not_cache_the_tensor_owner():
+    abi = LaunchABI(
+        public_args=("width",),
+        kernel_args=(LaunchBinding(name="width", kind="meta", source="width"),),
+    )
+    validator = triton_materializer._runtime_vector_validator(
+        SimpleNamespace(
+            launch_abi=abi,
+            artifact=SimpleNamespace(
+                metadata={
+                    "vector_numel_limit": 16,
+                    "ssa_schedule": {
+                        "reduction": {"mode": "row-vector", "extent": "width"}
+                    },
+                }
+            ),
+        )
+    )
+    width = torch.tensor(8)
+    ref = weakref.ref(width)
+    validator({"width": width})
+    width.fill_(32)
+    with pytest.raises(triton_materializer.RowVectorExtentError):
+        validator({"width": width})
+    del width
+    assert ref() is None
