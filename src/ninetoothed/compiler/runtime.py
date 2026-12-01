@@ -404,7 +404,7 @@ class _RuntimeValueContract:
         storage_offset_value = storage_offset() if storage_offset_callable else None
         scalar_value = None
 
-        if compare_scalar_tensor and not shape:
+        if compare_scalar_tensor and hasattr(value, "item"):
             item = value.item()
             scalar_value = (type(item), item)
 
@@ -1039,6 +1039,13 @@ def _reusable_layout_launch(prepared):
         or getattr(plan, "requires_values", True)
         or prepared.binding_plan is None
         or prepared.binding_plan.jagged_owners
+        or any(
+            contract.scalar_value is not None for contract in prepared.guard.positional
+        )
+        or any(
+            contract.scalar_value is not None
+            for _, contract in prepared.guard.keywords
+        )
     ):
         return None
 

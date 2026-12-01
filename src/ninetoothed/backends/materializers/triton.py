@@ -762,9 +762,7 @@ def _triton_specialization_key(compilation, args, kwargs):
             continue
 
         value = public[binding.source]
-        shape = getattr(value, "shape", None)
-
-        if shape is not None and not tuple(shape) and hasattr(value, "item"):
+        if hasattr(value, "item"):
             value = value.item()
 
         scalar_values.append((binding.source, type(value).__name__, repr(value)))

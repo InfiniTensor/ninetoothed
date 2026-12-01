@@ -95,3 +95,33 @@ def test_scalar_arguments_are_part_of_the_layout():
         out = torch.empty_like(x)
         kernel(x, out, value)
         torch.testing.assert_close(out, x * value)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("num_warps", [4, (4, 8)])
+def test_one_element_scalar_binding_uses_current_contents(num_warps):
+    def arrangement(x, out, scale):
+        return x.tile((16,)), out.tile((16,)), scale
+
+    def application(x, out, scale):
+        out = x * scale  # noqa: F841
+
+    kernel = ninetoothed.make(
+        arrangement,
+        application,
+        (Tensor(1), Tensor(1), Tensor(0, constexpr=True)),
+        kernel_name="one_element_scalar",
+        num_warps=num_warps,
+        num_stages=1,
+    )
+    x = torch.ones(16, device="cuda")
+    out = torch.empty_like(x)
+    scale = torch.tensor([2], device="cuda")
+    kernel(x, out, scale)
+    torch.testing.assert_close(out, 2 * x)
+
+    kernel(x, out, torch.tensor([3], device="cuda"))
+    torch.testing.assert_close(out, 3 * x)
+    scale.fill_(4)
+    kernel(x, out, scale)
+    torch.testing.assert_close(out, 4 * x)
