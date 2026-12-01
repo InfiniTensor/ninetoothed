@@ -218,7 +218,7 @@ def _strings(value: Any):
 
 def _pinned_names(program: ssa.Program) -> set[str]:
     """Names referenced from places CSE does not rewrite; never eliminated."""
-    pinned: set[str] = set()
+    pinned = {value.name for value in program.outputs}
     renamed = set(_NAME_ATTRS) | set(_NAME_TUPLE_ATTRS) | {"iter_args"}
 
     def visit(block: ssa.Block) -> None:
@@ -324,9 +324,4 @@ def eliminate_common_subexpressions(program: ssa.Program) -> tuple[ssa.Program, 
     if not removed:
         return program, 0
 
-    outputs = tuple(
-        replace(value, name=mapping.get(value.name, value.name))
-        for value in program.outputs
-    )
-
-    return replace(program, blocks=tuple(blocks), outputs=outputs), removed
+    return replace(program, blocks=tuple(blocks)), removed

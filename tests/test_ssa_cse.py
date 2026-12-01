@@ -1,4 +1,5 @@
 import struct
+from dataclasses import replace
 
 import pytest
 import torch
@@ -49,6 +50,18 @@ def test_duplicate_pure_operations_are_merged_and_uses_renamed():
         "%5",
     ]
     assert _ops(program)[2].operands == ("%3", "%3")
+
+
+def test_cse_keeps_distinct_public_results():
+    first = _op("arith.add", ("x", "y"), "%first")
+    second = _op("arith.add", ("x", "y"), "%second")
+    program = replace(
+        _program(first, second), outputs=first.results + second.results
+    )
+    ssa.verify_program(program, strict_types=True)
+    optimized, _ = eliminate_common_subexpressions(program)
+    ssa.verify_program(optimized, strict_types=True)
+    assert optimized.outputs == program.outputs
 
 
 def test_different_attributes_or_effects_are_not_merged():
