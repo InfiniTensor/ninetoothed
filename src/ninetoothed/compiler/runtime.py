@@ -1094,12 +1094,14 @@ def _layout_replay_guard(layout, args, kwargs):
                 or value.device != device
             ):
                 return False
+
             try:
                 start = value.data_ptr()
             except RuntimeError:
                 # Torch transforms can expose a strided Tensor without storage.
                 # As in _runtime_layout_key, leave it to the ordinary path.
                 return False
+
             starts.append(start)
             ends.append(start + span)
 

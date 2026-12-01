@@ -62,15 +62,49 @@ def test_recent_layout_guard_matches_fresh_views_and_checks_aliases():
 
 def test_recent_layout_declines_tensor_without_accessible_storage():
     x = torch.empty(4)
-    guard = runtime._layout_replay_guard(runtime._runtime_layout_key((x,), {}), (x,), {})
+    guard = runtime._layout_replay_guard(
+        runtime._runtime_layout_key((x,), {}), (x,), {}
+    )
 
     def check(row):
         assert type(row) is torch.Tensor
         assert runtime._runtime_layout_key((row,), {}) is None
         assert not guard((row,), {})
+
         return row
 
     torch.vmap(check)(torch.empty(2, 4))
+
+
+def test_recent_guard_agrees_with_layout_key_for_mixed_argument_slots():
+    buf = torch.empty(32)
+    x = buf[:8]
+    args = (1, x)
+    kwargs = {"other": buf[4:12], "scale": -0.0}
+    key = runtime._runtime_layout_key(args, kwargs)
+    matches = runtime._layout_replay_guard(key, args, kwargs)
+    candidates = [
+        (args, kwargs),
+        ((1, buf[1:9]), kwargs),
+        ((True, x), kwargs),
+        ((1.0, x), kwargs),
+        ((1, buf[::4]), kwargs),
+        ((1, x.double()), kwargs),
+        ((1, buf[:0]), kwargs),
+        (args, kwargs | {"other": buf[-8:]}),
+        (args, kwargs | {"other": x}),
+        (args, kwargs | {"scale": 0.0}),
+        (args, dict(reversed(kwargs.items()))),
+        ((1,), {"x": x, **kwargs}),
+    ]
+
+    if torch.cuda.is_available():
+        candidates.append(((1, x.cuda()), kwargs))
+
+    for actual, named in candidates:
+        assert matches(actual, named) == (
+            runtime._runtime_layout_key(actual, named) == key
+        )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

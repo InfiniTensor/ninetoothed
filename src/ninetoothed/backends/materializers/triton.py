@@ -196,7 +196,11 @@ def _jit_matrix_layout(compilation):
 
 
 def _materialize(compilation):
-    from ninetoothed.compiler.runtime import _binding_value, _empty_launch, _public_values
+    from ninetoothed.compiler.runtime import (
+        _binding_value,
+        _empty_launch,
+        _public_values,
+    )
 
     _ensure_c_compiler()
     # Reloadable named artifacts must work from their source alone, without
@@ -207,12 +211,14 @@ def _materialize(compilation):
         else _jit_matrix_layout(compilation)
     )
     handle = _materialize_jit_source(exact)
+
     if exact is compilation:
         return handle
 
     abi = compilation.launch_abi
     bindings = tuple(
-        binding for binding in abi.kernel_args
+        binding
+        for binding in abi.kernel_args
         if binding.kind in {"shape", "stride"}
         and binding.name in compilation.kernel.metadata["runtime_shape_params"]
     )
@@ -227,24 +233,33 @@ def _materialize(compilation):
         public = _public_values(
             abi, args, kwargs, specs=compilation.kernel.tensors, device_types=devices
         )
+
         if _empty_launch(abi, public):
             return primary(*args, **kwargs)
+
         layout = tuple(_binding_value(binding, public) for binding in bindings)
+
         with lock:
             # Never evict: replacing an admission would create another permanent
             # Triton binary. Both sources retain independent tuning namespaces.
             if len(layouts) < _MAX_EXACT_DOT_LAYOUTS:
                 layouts.add(layout)
+
             use_exact = layout in layouts
+
             if not use_exact and dynamic is None:
                 dynamic = _materialize_jit_source(compilation)
+
         if use_exact:
             return primary(*args, **kwargs)
+
         result = dynamic(*args, **kwargs)
         handle._selected_tuning_candidate = dynamic._selected_tuning_candidate
+
         return result
 
     handle._launch = launch
+
     return handle
 
 
@@ -399,6 +414,7 @@ def _bind_compiled_triton_launcher(compiled, grid):
 
     launcher = compiled.run
     dims = (grid + (1, 1, 1))[:3]
+
     if (
         type(launcher) is CudaLauncher
         and not launcher.global_scratch_size
@@ -457,11 +473,14 @@ def _cached_triton_runner(kernel, grid, kwargs):
         stream = cuda.get_current_stream(device)
         cache, keys, _, _, binder = kernel.device_caches[device]
         bound, specialization, options = binder(
-            *args, **(kwargs | {"debug": kwargs.get("debug", kernel.debug) or knobs.debug})
+            *args,
+            **(kwargs | {"debug": kwargs.get("debug", kernel.debug) or knobs.debug}),
         )
         compiled = cache.get(compute_cache_key(keys, specialization, options))
+
         if compiled is None or hasattr(compiled, "result"):
             return run_jit(args)
+
         for (name, _), (value, namespace) in kernel.used_global_vals.items():
             if namespace.get(name, _MISSING_TRITON_GLOBAL) != value:
                 return run_jit(args)
