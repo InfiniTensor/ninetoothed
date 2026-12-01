@@ -636,7 +636,7 @@ class TritonTarget(EmitterTarget):
             block = "1"
             offsets = program_id
         elif context.vector_program:
-            block = f"triton.next_power_of_2({context.total})"
+            block = f"max(1, triton.next_power_of_2({context.total}))"
             offsets = "tl.arange(0, BLOCK)"
         else:
             block = str(block_size)

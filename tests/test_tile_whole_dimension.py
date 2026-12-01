@@ -35,6 +35,21 @@ def _column_centre(x, out):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_whole_empty_reduction_writes_the_sum_identity():
+    def arrangement(x, out):
+        return x.tile((1, -1)), out.tile((1, 1))
+
+    def application(x, out):
+        out = ntl.sum(x, axis=1)[:, None]  # noqa: F841
+
+    kernel = _make(arrangement, application, "empty_whole_sum")
+    x = torch.empty(3, 0, device="cuda")
+    out = torch.full((3, 1), 7.0, device="cuda")
+    kernel(x, out)
+    torch.testing.assert_close(out, x.sum(1, keepdim=True))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("shape", [(5, 7), (33, 1), (1, 300), (64, 64), (0, 5), (3, 0)])
 def test_whole_dimension_tiles_match_torch(shape):
     rows = _make(
