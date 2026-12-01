@@ -382,16 +382,18 @@ def _bind_compiled_triton_launcher(compiled, grid):
     return run
 
 
-def _cached_triton_runner(kernel, grid, kwargs, tail, tensor_args):
+def _cached_triton_runner(kernel, grid, kwargs):
     """Replay a concrete Triton 3.5.1 CUDA specialization on its current stream."""
     from triton import knobs
     from triton.runtime import driver
+    from triton.runtime.jit import compute_cache_key
 
     cuda = driver.active
     knobs = knobs.runtime
-    tensor_type = sys.modules["torch"].Tensor
-    variants = {}
     compiled_grid = (grid + (1, 1, 1))[:3]
+    bind_launcher = functools.lru_cache(maxsize=8)(
+        lambda compiled: _bind_compiled_triton_launcher(compiled, compiled_grid)
+    )
 
     def run_jit(args):
         return kernel.run(*args, grid=grid, warmup=False, **kwargs)
@@ -409,38 +411,21 @@ def _cached_triton_runner(kernel, grid, kwargs, tail, tensor_args):
         ):
             return run_jit(args)
 
-        # All non-pointer arguments (including runtime integers and constexprs)
-        # and launch options are fixed by the prepared invocation. CUDA's
-        # remaining pointer specialization is dtype and 16-byte divisibility.
-        alignment = 0
-        for i, dtype in tensor_args:
-            arg = args[i]
-            if type(arg) is not tensor_type or arg.dtype is not dtype:
-                return run_jit(args)
-            alignment = (alignment << 1) | (arg.data_ptr() & 15 == 0)
-
+        # Only Triton's current per-device cache can authorize a replay.
+        # Cache the binding of a launcher, never the selection of a binary.
         device = cuda.get_current_device()
-        key = (device, alignment)
-        entry = variants.get(key)
-        if entry is not None and entry[0] == kernel.hash:
-            for (name, _), (value, namespace) in kernel.used_global_vals.items():
-                if namespace.get(name, _MISSING_TRITON_GLOBAL) != value:
-                    return run_jit(args)
-            return entry[1](*args, *tail, stream=cuda.get_current_stream(device))
-
-        compiled = run_jit(args)
-        if compiled is not None:
-            # CompiledKernel's launcher still manages scratch allocation, launch
-            # metadata, backend error handling, and the enter/exit hook chains.
-            if hasattr(compiled, "result"):
-                compiled = compiled.result()
-            if len(variants) >= 8:
-                variants.pop(next(iter(variants)))
-            variants[key] = (
-                kernel.hash,
-                _bind_compiled_triton_launcher(compiled, compiled_grid),
-            )
-        return None
+        stream = cuda.get_current_stream(device)
+        cache, keys, _, _, binder = kernel.device_caches[device]
+        bound, specialization, options = binder(
+            *args, **(kwargs | {"debug": kwargs.get("debug", kernel.debug) or knobs.debug})
+        )
+        compiled = cache.get(compute_cache_key(keys, specialization, options))
+        if compiled is None or hasattr(compiled, "result"):
+            return run_jit(args)
+        for (name, _), (value, namespace) in kernel.used_global_vals.items():
+            if namespace.get(name, _MISSING_TRITON_GLOBAL) != value:
+                return run_jit(args)
+        return bind_launcher(compiled)(*bound.values(), stream=stream)
 
     return run
 
@@ -470,22 +455,11 @@ def _prepare_cached_triton_runner(kernel, grid, args, kwargs, tensor_indices):
     if type(kernel) is not JITFunction or type(driver.active) is not CudaDriver:
         return None
 
-    tensors = []
     for index in tensor_indices:
         value = args[index]
         if type(value) is not torch.Tensor or kernel.params[index].is_constexpr:
             return None
-        tensors.append((index, value.dtype))
-
-    # The emitted launcher passes tensor operands positionally and uses
-    # keywords only for fixed meta-parameters and launch options.
-    params = kernel.signature.parameters
-    bound = kernel.signature.bind(
-        *args, **{name: value for name, value in kwargs.items() if name in params}
-    )
-    bound.apply_defaults()
-    tail = tuple(bound.arguments.values())[len(args) :]
-    return _cached_triton_runner(kernel, grid, kwargs, tail, tuple(tensors))
+    return _cached_triton_runner(kernel, grid, kwargs)
 
 
 def _triton_prepare_invocation(function, kernel):
