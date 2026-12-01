@@ -299,7 +299,9 @@ class Tensor:
             # removes runtime integer divisions and modulos by ``n`` from every
             # index expression derived from the outer shape, on all backends.
             new_size = (
-                1
+                -1
+                if stride == 0
+                else 1
                 if whole
                 else (
                     _div(
@@ -309,8 +311,6 @@ class Tensor:
                     )
                     + 1
                 )
-                if stride != 0
-                else -1
             )
 
             outer_shape.append(new_size)

@@ -3,7 +3,7 @@ import torch
 
 import ninetoothed
 import ninetoothed.language as ntl
-from ninetoothed import Tensor
+from ninetoothed import Symbol, Tensor
 
 
 def test_whole_dimension_tiles_have_one_tile():
@@ -14,6 +14,12 @@ def test_whole_dimension_tiles_have_one_tile():
 def test_explicit_strides_and_dilation_keep_the_general_formula():
     assert "//" in str(Tensor(2).tile((1, -1), strides=(1, 2)).shape[1])
     assert "//" in str(Tensor(2).tile((-1, -1), dilation=(1, 2)).shape[1])
+
+
+def test_literal_zero_symbol_keeps_the_static_zero_stride_contract():
+    static = Tensor(shape=(0,)).tile((-1,))
+    symbolic_literal = Tensor(shape=(Symbol("0"),)).tile((-1,))
+    assert symbolic_literal.shape == static.shape
 
 
 def _make(arrangement, application, name, other=0):
