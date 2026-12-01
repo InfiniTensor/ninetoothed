@@ -36,6 +36,30 @@ def _count_prepares(monkeypatch):
     return counter
 
 
+def test_recent_layout_guard_matches_fresh_views_and_checks_aliases():
+    storage = torch.empty(64)
+    x = storage[::2]
+    y = torch.empty(64)[::2]
+    args = (x, y)
+    kwargs = {"scale": -0.0}
+    key = runtime._runtime_layout_key(args, kwargs)
+    matches = runtime._layout_replay_guard(key, args, kwargs)
+
+    assert matches((torch.empty(64)[1::2], y), kwargs)
+    assert not matches((x, storage[1::2]), kwargs)
+    assert not matches((x, x), kwargs)
+    assert not matches((x, torch.empty(32)), kwargs)
+    assert not matches((x, torch.empty(64, dtype=torch.double)[::2]), kwargs)
+    assert not matches(args, {"scale": 0.0})
+    assert not matches(args, {"other": -0.0})
+
+    alias_args = (x, x)
+    alias_key = runtime._runtime_layout_key(alias_args, {})
+    alias_matches = runtime._layout_replay_guard(alias_key, alias_args, {})
+    assert alias_matches((y, y), {})
+    assert not alias_matches((x, storage[::2]), {})
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_native_static_launch_does_not_replay_old_pointers():
     from ninetoothed.backends.materializers.cuda import _cuda_wrapper

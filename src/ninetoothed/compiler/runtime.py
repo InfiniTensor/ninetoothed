@@ -1032,6 +1032,86 @@ def _runtime_layout_key(args, kwargs):
     return len(args), tuple(kwargs), tuple(parts), overlaps
 
 
+def _layout_replay_guard(layout, args, kwargs):
+    """Check a validated layout without rebuilding its key or tensor spans."""
+    torch = sys.modules.get("torch")
+    if torch is None:
+        return None
+
+    tensor_type = torch.Tensor
+    npos, names, parts, overlaps = layout
+    tensors = []
+    literals = []
+    for index, (value, part) in enumerate(
+        zip((*args, *kwargs.values()), parts, strict=True)
+    ):
+        if type(value) is tensor_type and value.layout is torch.strided:
+            _, shape, stride, dtype, device = part
+            span = (
+                (sum((size - 1) * step for size, step in zip(shape, stride)) + 1)
+                * value.element_size()
+                if all(shape)
+                else 0
+            )
+            tensors.append((index, shape, stride, dtype, device, span))
+        elif type(value) in (type(None), bool, int, float, complex, str, bytes):
+            literals.append((index, *part))
+        else:
+            return None
+
+    if not tensors:
+        return None
+
+    alias = {(i, j): same for i, j, same in overlaps}
+    pairs = tuple(
+        (i, j, tensors[i][0], tensors[j][0], alias.get((i, j)))
+        for i in range(len(tensors))
+        for j in range(i + 1, len(tensors))
+    )
+    strided = torch.strided
+
+    def matches(args, kwargs):
+        if len(args) != npos or (tuple(kwargs) if kwargs else ()) != names:
+            return False
+
+        values = (*args, *kwargs.values()) if names else args
+        for index, expected_type, key in literals:
+            value = values[index]
+            if type(value) is not expected_type or _runtime_literal_key(value) != key:
+                return False
+
+        starts = []
+        ends = []
+        for index, shape, stride, dtype, device, span in tensors:
+            value = values[index]
+            if (
+                type(value) is not tensor_type
+                or value.layout is not strided
+                or value.is_nested
+                or value.dtype is not dtype
+                or value.shape != shape
+                or value.stride() != stride
+                or value.device != device
+            ):
+                return False
+            start = value.data_ptr()
+            starts.append(start)
+            ends.append(start + span)
+
+        for i, j, first, second, expected in pairs:
+            same = values[first] is values[second]
+            if same or (
+                starts[i] < ends[j] and starts[j] < ends[i]
+            ):
+                if same is not expected:
+                    return False
+            elif expected is not None:
+                return False
+        return True
+
+    return matches
+
+
 def _reusable_layout_launch(prepared):
     """Strip a prepared launch to what a pointer-independent replay needs."""
     plan = prepared.invocation_plan
@@ -1062,15 +1142,20 @@ def _verified_runtime_launch(launch):
     active = None
     prepared_calls = {}
     layouts = {}
+    active_layout = None
 
-    def remember_layout(layout, prepared):
+    def remember_layout(layout, prepared, args, kwargs):
+        nonlocal active_layout
         reusable = None if layout is None else _reusable_layout_launch(prepared)
 
         if reusable is None:
             return
 
+        guard = _layout_replay_guard(layout, args, kwargs)
         with lock:
             _remember_verified_runtime_call(layouts, layout, reusable)
+            if guard is not None:
+                active_layout = (guard, reusable)
 
     def evict(identity, token):
         nonlocal active, active_identity
@@ -1105,6 +1190,10 @@ def _verified_runtime_launch(launch):
         return prepared
 
     def verified(*args, **kwargs):
+        recent = active_layout
+        if recent is not None and recent[0](args, kwargs):
+            return recent[1].invoker(recent[1], args, kwargs)
+
         with lock:
             active_snapshot = active
             active_identity_snapshot = active_identity
@@ -1159,7 +1248,7 @@ def _verified_runtime_launch(launch):
             return reuse.invoker(reuse, args, kwargs)
 
         prepared = launch._ninetoothed_prepare(args, kwargs)
-        remember_layout(layout, prepared)
+        remember_layout(layout, prepared, args, kwargs)
         cached_prepared = remember(
             _two_tensor_call_identity(prepared.guard.two_tensor_state)
             if prepared.guard.two_tensor_state is not None

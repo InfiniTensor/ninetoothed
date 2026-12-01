@@ -558,6 +558,7 @@ def _tuned_runtime_launch(
         _arm_prepared_runtime_launch,
         _empty_launch,
         _first_output,
+        _layout_replay_guard,
         _public_values,
         _remember_verified_runtime_call,
         _reusable_layout_launch,
@@ -576,8 +577,10 @@ def _tuned_runtime_launch(
     # a second time.
     selections = {}
     layouts = {}
+    active_layout = None
 
-    def remember_layout(layout, selected, prepared):
+    def remember_layout(layout, selected, prepared, args, kwargs):
+        nonlocal active_layout
         if layout is None:
             return
 
@@ -586,8 +589,11 @@ def _tuned_runtime_launch(
         if reusable is None:
             return
 
+        guard = _layout_replay_guard(layout, args, kwargs)
         with lock:
             _remember_verified_runtime_call(layouts, layout, (selected, reusable))
+            if guard is not None:
+                active_layout = (guard, selected, reusable)
 
     def evict(identity, token):
         nonlocal active, active_identity
@@ -639,6 +645,11 @@ def _tuned_runtime_launch(
             return None
 
     def launch(*args, **kwargs):
+        recent = active_layout
+        if recent is not None and recent[0](args, kwargs):
+            record(recent[1])
+            return recent[2].invoker(recent[2], args, kwargs)
+
         with lock:
             active_snapshot = active
             active_identity_snapshot = active_identity
@@ -747,7 +758,7 @@ def _tuned_runtime_launch(
                     selected,
                     prepared,
                 )
-                remember_layout(layout, selected, prepared)
+                remember_layout(layout, selected, prepared, args, kwargs)
 
             record(selected)
 
@@ -765,7 +776,7 @@ def _tuned_runtime_launch(
                 return result
 
             remember_best_effort(identity, selection_key, selected, prepared)
-            remember_layout(layout, selected, prepared)
+            remember_layout(layout, selected, prepared, args, kwargs)
 
             return result
 
@@ -784,7 +795,7 @@ def _tuned_runtime_launch(
         )
         record(selected)
         remember_best_effort(identity, selection_key, selected, prepared)
-        remember_layout(layout, selected, prepared)
+        remember_layout(layout, selected, prepared, args, kwargs)
 
         return result
 
