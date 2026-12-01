@@ -1,3 +1,5 @@
+import struct
+
 import pytest
 import torch
 
@@ -198,6 +200,24 @@ def test_signed_zero_constants_are_not_merged():
 
     assert removed == 0
     assert len(_ops(program)) == 4
+
+
+def test_nan_constants_keep_their_sign_and_payload():
+    bits = ("7ff8000000000001", "fff8000000000001", "7ff8000000000002")
+    scalar = ssa.Type(kind="scalar", dtype="float64")
+    constants = tuple(
+        ssa.Operation(
+            opcode="arith.constant",
+            results=(ssa.Value(name=f"%{i}", type=scalar),),
+            attrs={"value": struct.unpack(">d", bytes.fromhex(pattern))[0]},
+        )
+        for i, pattern in enumerate((*bits, bits[0]))
+    )
+    program, removed = eliminate_common_subexpressions(_program(*constants))
+
+    assert removed == 1
+    actual = tuple(struct.pack(">d", op.attrs["value"]).hex() for op in _ops(program))
+    assert actual == bits
 
 
 def test_names_held_in_attributes_are_renamed():

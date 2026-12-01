@@ -10,6 +10,7 @@ second ``m[:, None]`` view had a different SSA name.
 
 from __future__ import annotations
 
+import struct
 from dataclasses import replace
 from typing import Any, Mapping
 
@@ -118,7 +119,7 @@ def _freeze(value: Any) -> Any:
     # Tag scalars by type and floats by bit pattern so that ``0.0`` and
     # ``-0.0`` (equal under ``==``) or ``1``, ``1.0`` and ``True`` never collide.
     if isinstance(value, float):
-        return ("float", value.hex())
+        return ("float", struct.pack(">d", value))
 
     if isinstance(value, (bool, int)):
         return (type(value).__name__, value)
