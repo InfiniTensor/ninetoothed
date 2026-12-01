@@ -367,6 +367,42 @@ def test_wide_rows_validate_output_before_scalar_fallback(monkeypatch, output_sh
         kernel(x, out)
 
 
+def test_aot_does_not_emit_a_row_schedule_that_requires_jit_shape_checks(
+    tmp_path, monkeypatch
+):
+    from ninetoothed.backends.materializers import triton
+    from ninetoothed.compiler import DEFAULT_COMPILER, CompileRequest
+
+    def arrangement(x, out):
+        return x.tile((1, -1)), out.tile((1, -1))
+
+    request = CompileRequest(
+        arrangement=arrangement,
+        application=_softmax,
+        tensors=(Tensor(2, dtype="float32"), Tensor(2, dtype="float32")),
+        backend="triton",
+        num_warps=4,
+        num_stages=1,
+        max_num_configs=1,
+    )
+    compilation = DEFAULT_COMPILER.compile(request)
+    reduction = compilation.artifact.metadata["ssa_schedule"]["reduction"]
+    assert reduction["shape_constraints"]
+
+    class SignatureReady(Exception):
+        pass
+
+    def check_signature(compilation, source, library):
+        triton._compile_signature(compilation)
+        reduction = compilation.artifact.metadata["ssa_schedule"]["reduction"]
+        assert reduction["mode"] == "scalar-fallback"
+        raise SignatureReady
+
+    monkeypatch.setattr(triton, "_ensure_aot_library", check_signature)
+    with pytest.raises(SignatureReady):
+        DEFAULT_COMPILER.materialize(compilation, output_dir=tmp_path, mode="aot")
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_row_vector_launch_checks_are_cached_across_tuning_candidates(monkeypatch):
     import sympy

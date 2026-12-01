@@ -204,11 +204,7 @@ def _materialize(compilation):
             validate_bindings,
         )
 
-    reduction = (
-        getattr(artifact, "metadata", {}).get("ssa_schedule", {}).get("reduction", {})
-    )
-
-    if reduction.get("mode") == "row-vector" and reduction.get("shape_constraints"):
+    if _requires_checked_row_vector(artifact):
         handle._launch = _scalar_fallback_launch(compilation, handle._launch)
 
     return handle
@@ -826,6 +822,21 @@ class RowVectorExtentError(ValueError):
     """A row-vector reduction extent exceeds the backend vector limit."""
 
 
+def _requires_checked_row_vector(artifact):
+    schedule = getattr(artifact, "metadata", {}).get("ssa_schedule", {})
+    reduction = schedule.get("reduction", {})
+    return reduction.get("mode") == "row-vector" and reduction.get("shape_constraints")
+
+
+def _scalar_fallback_request(compilation):
+    request = compilation.request
+    options = {
+        name: dict(value) for name, value in (request.pass_options or {}).items()
+    }
+    options.setdefault("ssa.analyze_effects", {})["symbolic_store_row_vector"] = False
+    return replace(request, pass_options=options)
+
+
 def _scalar_fallback_launch(compilation, primary):
     """Dispatch rows too wide for a relaxed row-vector schedule to a fallback.
 
@@ -845,16 +856,8 @@ def _scalar_fallback_launch(compilation, primary):
             if fallback is None:
                 from ninetoothed.compiler.driver import DEFAULT_COMPILER
 
-                request = compilation.request
-                options = {
-                    name: dict(value)
-                    for name, value in dict(request.pass_options or {}).items()
-                }
-                options.setdefault("ssa.analyze_effects", {})[
-                    "symbolic_store_row_vector"
-                ] = False
                 fallback = DEFAULT_COMPILER.materialize(
-                    replace(request, pass_options=options), mode="jit"
+                    _scalar_fallback_request(compilation), mode="jit"
                 )
 
             return fallback(*args, **kwargs)
@@ -988,6 +991,12 @@ def _runtime_vector_validator(compilation):
 
 def _aot_materialize(compilation, *, output_dir):
     from ninetoothed.compiler.runtime import Handle, _publish_library
+
+    if _requires_checked_row_vector(compilation.artifact):
+        # A binary launcher cannot rely on the Torch JIT validation wrapper.
+        from ninetoothed.compiler.driver import DEFAULT_COMPILER
+
+        compilation = DEFAULT_COMPILER.compile(_scalar_fallback_request(compilation))
 
     compilation = _select_aot_candidate(compilation)
     artifact = compilation.artifact
