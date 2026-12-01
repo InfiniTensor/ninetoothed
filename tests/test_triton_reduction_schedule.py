@@ -144,9 +144,12 @@ def _request():
 
 @pytest.mark.parametrize(
     ("width", "requested_warps", "expected_warps"),
-    ((17, None, 1), (32, None, 1), (33, None, 4), (17, 4, 4)),
+    ((17, None, 1), (32, None, 1), (33, None, 4), (17, 8, 8)),
 )
-def test_static_row_vector_default_warps(width, requested_warps, expected_warps):
+@pytest.mark.parametrize("caller", ("cuda", "torch"))
+def test_static_row_vector_default_warps(
+    width, requested_warps, expected_warps, caller
+):
     def arrangement(x, out):
         return x.tile((1, width)), out.tile((1,))
 
@@ -156,15 +159,47 @@ def test_static_row_vector_default_warps(width, requested_warps, expected_warps)
             application=_row_min,
             tensors=(Tensor(2), Tensor(1)),
             backend="triton",
+            caller=caller,
             num_warps=requested_warps,
             max_num_configs=1,
         )
     )
 
+    packed = caller == "torch"
+    schedule = compilation.artifact.metadata["ssa_schedule"]
+    assert (schedule.get("rows_per_program", 1) > 1) == packed
     assert tuple(
         candidate["num_warps"]
         for candidate in compilation.launch_plan.tuning_candidates
-    ) == (expected_warps,)
+    ) == (4 if packed and requested_warps is None else expected_warps,)
+
+
+@pytest.mark.parametrize("device", get_available_devices())
+@pytest.mark.parametrize("rows", (0, 1, 137, 389))
+def test_packed_reduction_uses_independent_rows_and_masks_output_tail(device, rows):
+    def arrangement(x, out):
+        return x.tile((3, 7)), out.tile((3,))
+
+    def application(x, out):
+        out = ntl.sum(x * x, axis=1) / x.shape[1]  # noqa: F841
+
+    kernel = make(
+        arrangement,
+        application,
+        (Tensor(2), Tensor(1)),
+        backend="triton",
+        max_num_configs=1,
+    )
+    x = torch.randn((rows, 16), device=device)[:, 1::2][:, :7]
+    backing = torch.full((2 * rows + 9,), -123.0, device=device)
+    out = backing[1 : 2 * rows : 2]
+    kernel(x, out)
+
+    schedule = kernel._artifact.metadata["ssa_schedule"]
+    assert schedule.get("rows_per_program", 1) > 1
+    torch.testing.assert_close(out, x.square().mean(1))
+    assert torch.all(backing[0 : 2 * rows : 2] == -123.0)
+    assert torch.all(backing[2 * rows :] == -123.0)
 
 
 def test_reduction_domain_selects_triton_row_vector_schedule():

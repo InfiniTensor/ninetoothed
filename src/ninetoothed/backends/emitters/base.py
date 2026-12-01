@@ -29,6 +29,7 @@ class ModuleRenderContext:
     block_program: bool
     scalar_program: bool
     cooperative_reduction_program: bool = False
+    packed_row_count: str | None = None
     private_meta_parameters: tuple[tuple[str, int], ...] = ()
     scheduled_metadata: Mapping[str, Any] = field(default_factory=dict)
     lowering_plans: dict[str, Any] = field(default_factory=dict)
@@ -169,6 +170,11 @@ class EmitterTarget(ABC):
     def vector_reduce(self, operator: str, operand: str, axis: int) -> str:
         raise NotImplementedError(
             f"Emitter {type(self).__name__} has no vector reduction syntax."
+        )
+
+    def packed_row_reduce(self, operator: str, operand: str, rows: int) -> str:
+        raise NotImplementedError(
+            f"Emitter {type(self).__name__} has no packed row reduction syntax."
         )
 
     def vector_splat(self, shape: str, value: str, dtype: str) -> str:
