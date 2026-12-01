@@ -137,8 +137,14 @@ def _jit_matrix_layout(compilation):
     artifact = compilation.artifact
     kernel = compilation.kernel
     if not artifact.metadata.get("program_mode", {}).get("block") or any(
-        int(spec.attrs.get("source_ndim", spec.ndim)) > 2 or spec.jagged_dim is not None
-        for spec in kernel.tensors
+        spec.jagged_dim is not None for spec in kernel.tensors
+    ):
+        return compilation
+
+    # Higher-rank index expressions benefit from folding, but specializing
+    # every layout for every tuning candidate multiplies compilation work.
+    if len(compilation.launch_plan.tuning_candidates) > 1 and any(
+        int(spec.attrs.get("source_ndim", spec.ndim)) > 2 for spec in kernel.tensors
     ):
         return compilation
 

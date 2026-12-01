@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import pytest
 import torch
 
@@ -80,7 +82,9 @@ def test_jit_matrix_constants_do_not_freeze_layout_or_change_aot_source():
         if binding.kind in {"shape", "stride"}
     }.intersection(compilation.kernel.metadata["runtime_shape_params"])
     assert params
-    assert all(f"\n    {name}," in compilation.artifact.primary_source for name in params)
+    assert all(
+        f"\n    {name}," in compilation.artifact.primary_source for name in params
+    )
     kernel = DEFAULT_COMPILER.materialize(compilation)
     assert params <= {p.name for p in kernel._kernel.params if p.is_constexpr}
     assert kernel._compilation.launch_abi == compilation.launch_abi
@@ -91,6 +95,50 @@ def test_jit_matrix_constants_do_not_freeze_layout_or_change_aot_source():
         out = torch.empty((m, n), device="cuda", dtype=torch.float16)
         kernel(a, b, out)
         torch.testing.assert_close(out, a @ b, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_jit_layout_constants_for_single_schedule_high_rank_dot():
+    def high_rank_arrangement(a, b, out):
+        return arrangement(
+            a.squeeze(0).squeeze(0), b.squeeze(0).squeeze(0), out.squeeze(0).squeeze(0)
+        )
+
+    request = CompileRequest(
+        arrangement=high_rank_arrangement,
+        application=application,
+        tensors=tuple(Tensor(shape=(1, 1, 32, 32)) for _ in range(3)),
+        backend="triton",
+        num_warps=4,
+        max_num_configs=1,
+    )
+    comp = DEFAULT_COMPILER.compile(request)
+    kernel = DEFAULT_COMPILER.materialize(comp)
+    strides = {
+        binding.name
+        for binding in comp.launch_abi.kernel_args
+        if binding.kind == "stride"
+    }
+    assert strides
+    assert strides <= {
+        param.name for param in kernel._kernel.params if param.is_constexpr
+    }
+    tuned = DEFAULT_COMPILER.compile(
+        replace(request, num_warps=(4, 8), max_num_configs=2)
+    )
+    assert len(tuned.launch_plan.tuning_candidates) == 2
+    tuned_kernel = DEFAULT_COMPILER.materialize(tuned)
+    assert not strides.intersection(
+        param.name for param in tuned_kernel._kernel.params if param.is_constexpr
+    )
+
+    a, b = (
+        torch.randint(-2, 3, (1, 1, 32, 32), device="cuda").half() for _ in range(2)
+    )
+    out = torch.empty_like(a)
+    for lhs in (a, a.transpose(-1, -2), a):
+        kernel(lhs, b, out)
+        torch.testing.assert_close(out, lhs @ b, rtol=0, atol=0)
 
 
 _FLOAT8_E5M2_CONFIG = (
