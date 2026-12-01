@@ -1011,7 +1011,7 @@ def _runtime_layout_key(args, kwargs):
                 * itemsize
             )
             parts.append((type(value), shape, stride, value.dtype, value.device))
-            spans.append((start, start + extent))
+            spans.append((start, start + extent, id(value)))
             continue
 
         if not _is_cacheable_runtime_literal(value):
@@ -1020,10 +1020,11 @@ def _runtime_layout_key(args, kwargs):
         parts.append((type(value), _runtime_literal_key(value)))
 
     overlaps = tuple(
-        (first, second)
+        (first, second, spans[first][2] == spans[second][2])
         for first in range(len(spans))
         for second in range(first + 1, len(spans))
-        if spans[first][0] < spans[second][1] and spans[second][0] < spans[first][1]
+        if spans[first][2] == spans[second][2]
+        or spans[first][0] < spans[second][1] and spans[second][0] < spans[first][1]
     )
 
     return len(args), tuple(kwargs), tuple(parts), overlaps

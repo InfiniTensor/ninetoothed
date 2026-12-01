@@ -543,6 +543,37 @@ def test_triton_prepared_invocation_caches_grid_without_launching(monkeypatch):
         prepare(("pointer", 0))
 
 
+def test_layout_replay_preserves_repeated_argument_slots(monkeypatch):
+    received = []
+
+    class Kernel:
+        def __getitem__(self, grid):
+            return lambda *args: received.append(args)
+
+    kernel = Kernel()
+    monkeypatch.setitem(globals(), "_prepared_test_kernel", kernel)
+
+    def generated(left, right):
+        _prepared_test_kernel[(1,)](left, right)
+
+    abi = LaunchABI(
+        public_args=("left", "right"),
+        kernel_args=tuple(
+            LaunchBinding(name=name, kind="tensor", source=name)
+            for name in ("left", "right")
+        ),
+    )
+    prepare = triton_materializer._triton_prepare_invocation(generated, kernel)
+    launch = runtime._verified_runtime_launch(
+        runtime._runtime_wrapper(generated, abi, prepare_invocation=prepare)
+    )
+    left = _FakeTensor((4,), data_ptr=100)
+    right = _FakeTensor((4,), data_ptr=104)
+    launch(left, left)
+    launch(left, right)
+    assert received == [(left, left), (left, right)]
+
+
 def test_triton_direct_winner_reuses_verified_binding_and_restores_aba(monkeypatch):
     public_calls = 0
     binding_calls = 0
