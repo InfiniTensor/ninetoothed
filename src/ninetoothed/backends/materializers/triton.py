@@ -342,40 +342,33 @@ def _candidate_launch(compilation, launch, kernel, candidate, validate_bindings)
 
 
 def _bind_compiled_triton_launcher(compiled, grid):
+    from triton import knobs
     from triton.backends.nvidia.driver import CudaLauncher
 
     launcher = compiled.run
+    dims = (grid + (1, 1, 1))[:3]
     if (
-        type(launcher) is not CudaLauncher
-        or launcher.global_scratch_size
-        or launcher.profile_scratch_size
+        type(launcher) is CudaLauncher
+        and not launcher.global_scratch_size
+        and not launcher.profile_scratch_size
     ):
-        return compiled[grid]
-
-    gx, gy, gz = grid
-    launch = launcher.launch
-    function = compiled.function
-    metadata = compiled.packed_metadata
-    cooperative_grid = launcher.launch_cooperative_grid
-    pdl = launcher.launch_pdl
+        launch = launcher.launch
+        prefix = (launcher.launch_cooperative_grid, launcher.launch_pdl, None, None)
+    else:
+        launch = launcher
+        prefix = ()
 
     def run(*args, stream):
-        # Keep the CUDA launcher (including its device-pointer validation).
-        # No scratch allocation or launch-hook metadata is needed on this path.
+        metadata = compiled.launch_metadata(grid, stream, *args)
         launch(
-            gx,
-            gy,
-            gz,
+            *dims,
             stream,
-            function,
-            cooperative_grid,
-            pdl,
-            None,
-            None,
+            compiled.function,
+            *prefix,
+            compiled.packed_metadata,
             metadata,
-            None,
-            None,
-            None,
+            knobs.runtime.launch_enter_hook,
+            knobs.runtime.launch_exit_hook,
             *args,
         )
 
@@ -390,24 +383,19 @@ def _cached_triton_runner(kernel, grid, kwargs):
 
     cuda = driver.active
     knobs = knobs.runtime
-    compiled_grid = (grid + (1, 1, 1))[:3]
     bind_launcher = functools.lru_cache(maxsize=8)(
-        lambda compiled: _bind_compiled_triton_launcher(compiled, compiled_grid)
+        lambda compiled: _bind_compiled_triton_launcher(compiled, grid)
     )
 
     def run_jit(args):
         return kernel.run(*args, grid=grid, warmup=False, **kwargs)
 
     def run(*args):
-        enter_hook = knobs.launch_enter_hook
-        exit_hook = knobs.launch_exit_hook
         if (
             driver.active is not cuda
             or kernel.pre_run_hooks
             or kernel.debug
             or knobs.debug
-            or getattr(enter_hook, "calls", enter_hook)
-            or getattr(exit_hook, "calls", exit_hook)
         ):
             return run_jit(args)
 

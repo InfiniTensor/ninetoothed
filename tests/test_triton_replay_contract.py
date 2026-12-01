@@ -53,3 +53,23 @@ def test_replay_observes_authoritative_kernel_cache(replay_kernel, invalidate):
         replacement.run.assert_called_once()
     else:
         assert key in kernel.device_caches[device][0]
+
+
+@pytest.mark.parametrize("phase", ["enter", "exit"])
+def test_replay_preserves_falsey_launch_hooks(replay_kernel, monkeypatch, phase):
+    from triton import knobs
+
+    _, run, out = replay_kernel
+    run(out, 16)
+    events = []
+
+    class Hook:
+        def __bool__(self):
+            return False
+
+        def __call__(self, metadata):
+            events.append(metadata.get()["stream"])
+
+    monkeypatch.setattr(knobs.runtime, f"launch_{phase}_hook", Hook())
+    run(out, 16)
+    assert events == [torch.cuda.current_stream().cuda_stream]
