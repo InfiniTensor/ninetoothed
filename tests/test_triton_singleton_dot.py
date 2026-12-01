@@ -71,7 +71,12 @@ def test_singleton_dot_runtime(device):
             _request(m=m, n=n, dtype=str(dtype).split(".")[-1])
         )
         assert "tl.dot(" not in compilation.artifact.primary_source
-        DEFAULT_COMPILER.materialize(compilation)(a, b, out)
+        kernel = DEFAULT_COMPILER.materialize(compilation)
+        assert (
+            kernel._compilation.artifact.primary_source
+            == compilation.artifact.primary_source
+        )
+        kernel(a, b, out)
         torch.testing.assert_close(
             out, (a.double() @ b.double()).float(), rtol=2e-5, atol=2e-5
         )

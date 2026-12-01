@@ -230,6 +230,7 @@ def test_triton_single_and_plain_materialization_use_verified_launch(
             kernel_name="verified_runtime",
             primary_source="",
             entrypoint="launch",
+            metadata={},
         ),
         launch_abi=abi,
         launch_plan=SimpleNamespace(

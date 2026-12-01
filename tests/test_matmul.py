@@ -4,6 +4,7 @@ import torch
 import ninetoothed
 import ninetoothed.language as ntl
 from ninetoothed import Symbol, Tensor
+from ninetoothed.compiler import DEFAULT_COMPILER, CompileRequest
 from tests.utils import get_available_devices
 
 BLOCK_SIZE_M = Symbol("BLOCK_SIZE_M", meta=True)
@@ -59,6 +60,37 @@ def matmul(lhs, rhs):
     matmul_kernel(lhs, rhs, output)
 
     return output
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_jit_matrix_constants_do_not_freeze_layout_or_change_aot_source():
+    compilation = DEFAULT_COMPILER.compile(
+        CompileRequest(
+            arrangement=arrangement,
+            application=application,
+            tensors=(Tensor(2), Tensor(2), Tensor(2)),
+            backend="triton",
+            num_warps=4,
+            max_num_configs=1,
+        )
+    )
+    params = {
+        binding.name
+        for binding in compilation.launch_abi.kernel_args
+        if binding.kind in {"shape", "stride"}
+    }.intersection(compilation.kernel.metadata["runtime_shape_params"])
+    assert params
+    assert all(f"\n    {name}," in compilation.artifact.primary_source for name in params)
+    kernel = DEFAULT_COMPILER.materialize(compilation)
+    assert params <= {p.name for p in kernel._kernel.params if p.is_constexpr}
+    assert kernel._compilation.launch_abi == compilation.launch_abi
+
+    for m, k, n, stride in ((32, 32, 32, 1), (48, 32, 64, 2), (32, 32, 32, 1)):
+        a = torch.randint(-2, 3, (m, k * stride), device="cuda").half()[:, ::stride]
+        b = torch.randint(-2, 3, (k, n), device="cuda").half()
+        out = torch.empty((m, n), device="cuda", dtype=torch.float16)
+        kernel(a, b, out)
+        torch.testing.assert_close(out, a @ b, rtol=0, atol=0)
 
 
 _FLOAT8_E5M2_CONFIG = (

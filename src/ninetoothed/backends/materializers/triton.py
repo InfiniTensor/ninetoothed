@@ -1,5 +1,6 @@
 """Triton artifact materialization."""
 
+import ast
 import ctypes
 import functools
 import os
@@ -131,6 +132,61 @@ def _ensure_c_compiler() -> None:
             return
 
 
+def _jit_matrix_layout(compilation):
+    """Specialize tiled matrix products on exact JIT-bound shapes and strides."""
+    artifact = compilation.artifact
+    kernel = compilation.kernel
+    if not artifact.metadata.get("program_mode", {}).get("block") or any(
+        int(spec.attrs.get("source_ndim", spec.ndim)) > 2 or spec.jagged_dim is not None
+        for spec in kernel.tensors
+    ):
+        return compilation
+
+    params = frozenset(
+        binding.name
+        for binding in compilation.launch_abi.kernel_args
+        if binding.kind in {"shape", "stride"}
+    ).intersection(kernel.metadata.get("runtime_shape_params", ()))
+    if not params:
+        return compilation
+
+    # Inspect and change only the emitted signature. Re-emitting the frontend
+    # SSA here would drop backend passes such as singleton-dot decomposition.
+    source = artifact.primary_source
+    name = f"{artifact.kernel_name}_kernel"
+    function = next(
+        node
+        for node in ast.parse(source).body
+        if isinstance(node, ast.FunctionDef) and node.name == name
+    )
+    if not any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "tl"
+        and node.func.attr == "dot"
+        for node in ast.walk(function)
+    ):
+        return compilation
+
+    lines = source.splitlines(keepends=True)
+    for arg in reversed(function.args.args):
+        if arg.arg in params and arg.annotation is None:
+            lineno = arg.end_lineno - 1
+            line = lines[lineno].encode("utf-8")
+            end = arg.end_col_offset
+            lines[lineno] = (line[:end] + b": tl.constexpr" + line[end:]).decode("utf-8")
+
+    # The canonical dynamic AOT source is untouched; JIT keys include the new
+    # source bytes and keep these autotuning results separate.
+    artifact = replace(
+        artifact,
+        sources=dict(artifact.sources)
+        | {artifact.primary_source_name: "".join(lines)},
+    )
+    return replace(compilation, artifact=artifact)
+
+
 def _materialize(compilation):
     from ninetoothed.compiler.runtime import (
         Handle,
@@ -140,6 +196,7 @@ def _materialize(compilation):
     )
 
     _ensure_c_compiler()
+    compilation = _jit_matrix_layout(compilation)
     artifact = compilation.artifact
     cache_key = compilation_cache_key(compilation)
     source = write_source(
