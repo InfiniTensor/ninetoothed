@@ -774,6 +774,7 @@ class ValidateTargetCapabilities(Pass):
 
 
 def create_default_registry() -> Registry:
+    from ninetoothed.compiler.loop_invariant import LoopInvariantMotion
     from ninetoothed.compiler.row_reductions import GroupReductionRows
 
     registry = Registry()
@@ -781,6 +782,11 @@ def create_default_registry() -> Registry:
     registry.register(AnalyzeEffects, tags=("generic", "analysis", "required"))
     registry.register(SelectSchedule, tags=("schedule",))
     registry.register(GroupReductionRows, tags=("schedule", "reduction"))
+    registry.register(
+        LoopInvariantMotion,
+        tags=("generic", "optimization", "loop"),
+        default_enabled=False,
+    )
     _register_backend_passes(registry)
     registry.register(DecomposeLinalg, tags=("generic", "linalg", "decomposition"))
     registry.register(
