@@ -991,7 +991,8 @@ def _runtime_layout_key(args, kwargs):
         if shape is not None and hasattr(value, "dtype"):
             # Nested/jagged tensors carry symbolic sizes and owner offsets;
             # leave them to the fully verified path.
-            if getattr(value, "is_nested", False):
+            device = getattr(value, "device", None)
+            if device is None or getattr(value, "is_nested", False):
                 return None
 
             try:
@@ -1011,7 +1012,7 @@ def _runtime_layout_key(args, kwargs):
                 else (sum((size - 1) * step for size, step in zip(shape, stride)) + 1)
                 * itemsize
             )
-            parts.append((type(value), shape, stride, value.dtype, value.device))
+            parts.append((type(value), shape, stride, value.dtype, device))
             spans.append((start, start + extent, id(value)))
             continue
 

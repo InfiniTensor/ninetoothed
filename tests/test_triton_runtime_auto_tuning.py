@@ -351,6 +351,14 @@ def test_verified_runtime_launch_preserves_argument_errors():
         launch(value, 2, unknown=True)
 
 
+def test_optional_tensor_device_does_not_break_verified_launch():
+    launch, calls = _verified_runtime_fixture()
+    tensor = _FakeTensor((4,))
+    del tensor.device
+    launch(tensor)
+    assert calls == [(tensor,)]
+
+
 def test_verified_runtime_fast_key_defers_invalid_tensor_to_validation():
     abi = LaunchABI(
         public_args=("first", "second", "scale"),
