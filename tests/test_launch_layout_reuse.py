@@ -99,6 +99,33 @@ def test_aliasing_and_strides_are_part_of_the_layout():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_replay_respecializes_misaligned_pointers_and_binds_keyword_names(monkeypatch):
+    def subtract(x, y, out):
+        out = x - y  # noqa: F841
+
+    kernel = ninetoothed.make(
+        _arrangement,
+        subtract,
+        (Tensor(1), Tensor(1), Tensor(1)),
+        num_warps=4,
+        num_stages=1,
+        kernel_name="offset_keyword_replay",
+    )
+    base = torch.arange(129.0, device="cuda")
+    y = torch.ones(128, device="cuda")
+    out = torch.empty_like(y)
+    kernel(x=base[:-1], y=y, out=out)
+    prepares = _count_prepares(monkeypatch)
+    x = base[1:].requires_grad_()
+    assert base.data_ptr() % 16 == 0 and x.data_ptr() % 16 != 0
+    kernel(x=x, y=y, out=out)
+    torch.testing.assert_close(out, x - y)
+    assert not prepares
+    kernel(y=x, out=out, x=y)
+    torch.testing.assert_close(out, y - x)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_scalar_arguments_are_part_of_the_layout():
     def arrangement(x, out, scale):
         return x.tile((BLOCK,)), out.tile((BLOCK,)), scale

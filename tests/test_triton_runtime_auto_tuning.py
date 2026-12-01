@@ -101,6 +101,18 @@ def _contiguous_stride(shape):
     return tuple(reversed(result))
 
 
+def test_layout_key_distinguishes_scalar_types_and_device_indices():
+    def key(value):
+        return runtime._runtime_layout_key((value,), {})
+
+    assert len({key(True), key(1), key(1.0), key(0.0), key(-0.0)}) == 5
+    assert key(_FakeTensor((4,), device="cuda:0")) != key(
+        _FakeTensor((4,), device="cuda:1")
+    )
+    assert key(_FakeTensor(())) is None
+    assert key(_FakeTensor((4,), stride=(-1,))) is None
+
+
 class _FakeTuner:
     def __init__(self, candidates, key_function, *, selected_index=None):
         self._funcs = tuple(candidates)

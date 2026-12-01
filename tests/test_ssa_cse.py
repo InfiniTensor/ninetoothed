@@ -98,6 +98,38 @@ def test_values_defined_in_a_region_do_not_leak_out():
     assert _ops(program)[-1].operands == ("%1", "out")
 
 
+def test_sibling_branches_only_reuse_their_own_definitions():
+    condition = ssa.Value(name="condition", type=ssa.Type(kind="scalar", dtype="bool"))
+
+    def branch(first, second):
+        return ssa.Block(
+            operations=(
+                _op("arith.add", ("x", "y"), first),
+                _op("arith.add", ("x", "y"), second),
+                _op("scf.yield", (second,)),
+            )
+        )
+
+    select = ssa.Operation(
+        opcode="scf.if",
+        operands=("condition",),
+        results=(ssa.Value(name="%r", type=F32),),
+        regions=(branch("%left", "%left2"), branch("%right", "%right2")),
+    )
+    program = _program(select)
+    program = replace(
+        program, inputs=(*program.inputs, condition), outputs=select.results
+    )
+    ssa.verify_program(program, strict_types=True)
+    optimized, removed = eliminate_common_subexpressions(program)
+    ssa.verify_program(optimized, strict_types=True)
+    assert removed == 2
+    assert [b.operations[-1].operands for b in _ops(optimized)[0].regions] == [
+        ("%left",),
+        ("%right",),
+    ]
+
+
 def test_memory_reads_are_not_merged_across_stores():
     inner = ssa.Block(
         operations=(
