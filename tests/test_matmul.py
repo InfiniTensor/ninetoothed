@@ -1,3 +1,4 @@
+import functools
 from dataclasses import replace
 
 import pytest
@@ -139,6 +140,42 @@ def test_jit_layout_constants_for_single_schedule_high_rank_dot():
     for lhs in (a, a.transpose(-1, -2), a):
         kernel(lhs, b, out)
         torch.testing.assert_close(out, lhs @ b, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_shape_churn_stops_creating_exact_dot_variants(monkeypatch):
+    from triton.runtime.jit import JITFunction
+
+    handle = ninetoothed.make(
+        functools.partial(
+            arrangement, BLOCK_SIZE_M=16, BLOCK_SIZE_N=16, BLOCK_SIZE_K=16
+        ),
+        application,
+        (Tensor(2), Tensor(2), Tensor(2)),
+        num_warps=4,
+        num_stages=1,
+        kernel_name="bounded_matrix_layout",
+    )
+    compiled = []
+    original = JITFunction._do_compile
+
+    def count(self, *args, **kwargs):
+        if self.__name__ == handle._kernel.__name__:
+            compiled.append(self)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(JITFunction, "_do_compile", count)
+    b = torch.eye(16, device="cuda", dtype=torch.float16)
+    counts = []
+    for m in range(16, 16 * 15, 16):
+        a = torch.randn(m, 16, device="cuda", dtype=torch.float16)
+        out = torch.empty_like(a)
+        handle(a, b, out)
+        torch.testing.assert_close(out, a, rtol=0, atol=0)
+        counts.append(len(compiled))
+    assert compiled and compiled[0] is handle._kernel
+    assert len(set(compiled)) == 2
+    assert counts[-3:] == [counts[-3]] * 3
 
 
 _FLOAT8_E5M2_CONFIG = (

@@ -37,6 +37,7 @@ from ninetoothed.dtype import normalize_dtype
 from ninetoothed.targets import runtime_device_types
 
 _TRITON_AOT_LAUNCHER_SCHEMA = 2
+_MAX_EXACT_DOT_LAYOUTS = 8
 _TRITON_MODULE_PATTERN = re.compile(
     r"^CUmodule ([A-Za-z_][A-Za-z0-9_]*)_mod = NULL;$", re.MULTILINE
 )
@@ -195,6 +196,59 @@ def _jit_matrix_layout(compilation):
 
 
 def _materialize(compilation):
+    from ninetoothed.compiler.runtime import _binding_value, _empty_launch, _public_values
+
+    _ensure_c_compiler()
+    # Reloadable named artifacts must work from their source alone, without
+    # the in-memory admission state below.
+    exact = (
+        compilation
+        if compilation.launch_abi.named_layout is not None
+        else _jit_matrix_layout(compilation)
+    )
+    handle = _materialize_jit_source(exact)
+    if exact is compilation:
+        return handle
+
+    abi = compilation.launch_abi
+    bindings = tuple(
+        binding for binding in abi.kernel_args
+        if binding.kind in {"shape", "stride"}
+        and binding.name in compilation.kernel.metadata["runtime_shape_params"]
+    )
+    devices = runtime_device_types(compilation)
+    primary = handle._launch
+    layouts = set()
+    lock = threading.Lock()
+    dynamic = None
+
+    def launch(*args, **kwargs):
+        nonlocal dynamic
+        public = _public_values(
+            abi, args, kwargs, specs=compilation.kernel.tensors, device_types=devices
+        )
+        if _empty_launch(abi, public):
+            return primary(*args, **kwargs)
+        layout = tuple(_binding_value(binding, public) for binding in bindings)
+        with lock:
+            # Never evict: replacing an admission would create another permanent
+            # Triton binary. Both sources retain independent tuning namespaces.
+            if len(layouts) < _MAX_EXACT_DOT_LAYOUTS:
+                layouts.add(layout)
+            use_exact = layout in layouts
+            if not use_exact and dynamic is None:
+                dynamic = _materialize_jit_source(compilation)
+        if use_exact:
+            return primary(*args, **kwargs)
+        result = dynamic(*args, **kwargs)
+        handle._selected_tuning_candidate = dynamic._selected_tuning_candidate
+        return result
+
+    handle._launch = launch
+    return handle
+
+
+def _materialize_jit_source(compilation):
     from ninetoothed.compiler.runtime import (
         Handle,
         _runtime_wrapper,
@@ -202,8 +256,6 @@ def _materialize(compilation):
         import_python_module,
     )
 
-    _ensure_c_compiler()
-    compilation = _jit_matrix_layout(compilation)
     artifact = compilation.artifact
     cache_key = compilation_cache_key(compilation)
     source = write_source(
