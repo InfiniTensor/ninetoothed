@@ -150,6 +150,67 @@ def test_replay_respecializes_misaligned_pointers_and_binds_keyword_names(monkey
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_compiled_replay_checks_alignment_and_uses_current_stream(monkeypatch):
+    import triton
+    from triton.backends.nvidia.driver import CudaLauncher
+
+    if triton.__version__ != "3.5.1" or torch.version.hip is not None:
+        pytest.skip("requires the Triton 3.5.1 CUDA launcher")
+
+    def fixed_tile(x, y, out):
+        return x.tile((128,)), y.tile((128,)), out.tile((128,))
+
+    kernel = ninetoothed.make(
+        fixed_tile,
+        _add,
+        (Tensor(1), Tensor(1), Tensor(1)),
+        num_warps=4,
+        num_stages=1,
+        kernel_name="compiled_layout_replay",
+    )
+    storage = torch.arange(129.0, device="cuda")
+    aligned, unaligned = storage[:-1], storage[1:]
+    y = torch.ones(128, device="cuda")
+    torch.cuda.synchronize()
+
+    streams = []
+    launch = CudaLauncher.__call__
+
+    def launched(self, gx, gy, gz, stream, *args):
+        streams.append(stream)
+        return launch(self, gx, gy, gz, stream, *args)
+
+    monkeypatch.setattr(CudaLauncher, "__call__", launched)
+    runs = []
+    run = kernel._kernel.run
+
+    def counted(*args, **kwargs):
+        runs.append(kwargs)
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(kernel._kernel, "run", counted)
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        for x in (aligned, aligned, unaligned, unaligned, aligned):
+            out = torch.empty_like(y)
+            kernel(x, y, out)
+            torch.testing.assert_close(out, x + y)
+
+    assert len(runs) == 2
+    assert streams == [stream.cuda_stream] * 5
+
+    calls = []
+
+    def hook(*args, **kwargs):
+        calls.append(kwargs)
+
+    kernel._kernel.add_pre_run_hook(hook)
+    kernel(aligned, y, torch.empty_like(y))
+    assert len(runs) == 3 and len(calls) == 1
+    assert "BLOCK" in calls[0]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_scalar_arguments_are_part_of_the_layout():
     def arrangement(x, out, scale):
         return x.tile((BLOCK,)), out.tile((BLOCK,)), scale
