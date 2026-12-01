@@ -797,6 +797,11 @@ def _triton_tuning_candidates(
     request: CompileRequest,
     arranged,
 ) -> tuple[Mapping[str, Any], ...]:
+    from ninetoothed.backends.triton import (
+        CUDA_WARP_SIZE,
+        default_cuda_row_vector_extent,
+    )
+
     schedule = dict(metadata.get("ssa_schedule", {}))
 
     if schedule.get("granularity") == "layout-transfer" and metadata.get(
@@ -813,6 +818,11 @@ def _triton_tuning_candidates(
         schedule.get("num_warps"),
         default=4,
     )
+    extent = default_cuda_row_vector_extent(metadata, request.num_warps)
+    if extent is not None and extent.isdecimal() and 0 < int(extent) <= CUDA_WARP_SIZE:
+        # The next-power-of-two vector BLOCK fits in a single warp.
+        warps = (1,)
+
     stages = _configuration_values(
         request.num_stages,
         schedule.get("num_stages"),

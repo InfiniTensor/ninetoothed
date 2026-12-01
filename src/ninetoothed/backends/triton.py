@@ -26,6 +26,32 @@ if TYPE_CHECKING:
     from ninetoothed.compiler.passes import Registry
 
 
+DEFAULT_ROW_VECTOR_WARPS = (4, 8, 1)
+CUDA_WARP_SIZE = 32
+
+
+def default_cuda_row_vector_extent(metadata, requested_warps):
+    """Return the extent of a CUDA row vector using the compiler's warp search."""
+    if requested_warps is not None or not metadata.get("program_mode", {}).get(
+        "vector"
+    ):
+        return None
+
+    profile = metadata["target"]["profile"]
+    if profile["name"] != "generic" and profile["accelerator_vendor"] != "nvidia":
+        return None
+
+    schedule = metadata["ssa_schedule"]
+    if schedule.get("num_warps") != DEFAULT_ROW_VECTOR_WARPS:
+        return None
+
+    reduction = schedule["reduction"]
+    if reduction["mode"] == "row-vector":
+        return reduction["extent"]
+
+    return None
+
+
 class TritonBackend(Backend):
     name = Target.TRITON
     capability = Capability(
@@ -159,7 +185,9 @@ class TritonOptimizeSchedule(OptimizeSchedule):
             reduction = schedule.get("reduction", {})
 
             if reduction.get("mode") == "row-vector":
-                return {"schedule": {"num_warps": (4, 8, 1), "num_stages": 1}}
+                return {
+                    "schedule": {"num_warps": DEFAULT_ROW_VECTOR_WARPS, "num_stages": 1}
+                }
             return {"schedule": {"num_warps": 4}}
         return {"schedule": {"num_warps": 4}}
 

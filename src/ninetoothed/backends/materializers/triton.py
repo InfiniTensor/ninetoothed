@@ -202,12 +202,49 @@ def _materialize(compilation):
             handle,
             compilation,
             validate_bindings,
+            select_for_layout=_single_warp_row_selector(
+                compilation, by_launch, validate_bindings
+            ),
         )
 
     if _requires_checked_row_vector(artifact):
         handle._launch = _scalar_fallback_launch(compilation, handle._launch)
 
     return handle
+
+
+def _single_warp_row_selector(compilation, candidates, validate_bindings):
+    from ninetoothed.backends.triton import (
+        CUDA_WARP_SIZE,
+        default_cuda_row_vector_extent,
+    )
+
+    extent = default_cuda_row_vector_extent(
+        compilation.artifact.metadata, compilation.request.num_warps
+    )
+    if extent is None or extent.isdecimal():
+        return None
+
+    # Keep tuning whenever the candidates would differ in more than warp count.
+    # In particular, a meta binding can change the extent itself.
+    if (
+        any(c.get("meta_parameters") for c in candidates.values())
+        or len({c["num_stages"] for c in candidates.values()}) != 1
+    ):
+        return None
+
+    single_warp = next(
+        (launch for launch, c in candidates.items() if c["num_warps"] == 1), None
+    )
+    if single_warp is None:
+        return None
+
+    def select(public):
+        if 0 < validate_bindings(public) <= CUDA_WARP_SIZE:
+            return single_warp
+        return None
+
+    return select
 
 
 def _candidate_launch(compilation, launch, kernel, candidate, validate_bindings):
@@ -514,6 +551,8 @@ def _tuned_runtime_launch(
     handle,
     compilation,
     validate_bindings=None,
+    *,
+    select_for_layout=None,
 ):
     from ninetoothed.compiler.runtime import (
         _arm_prepared_runtime_launch,
@@ -680,6 +719,11 @@ def _tuned_runtime_launch(
             if selected is None:
                 selected = selections.get(selection_key)
 
+        if selected is None and select_for_layout is not None:
+            selected = select_for_layout(public)
+            if selected is not None:
+                select(selection_key, selected)
+
         if selected is None and alias_signature:
             selected = tuner._funcs[0]
 
@@ -791,24 +835,18 @@ def _runtime_validator(compilation, validate_bindings):
 
 
 def _runtime_binding_validator(compilation):
-    validators = tuple(
-        validator
-        for validator in (
-            _runtime_vector_validator(compilation),
-            build_layout_transfer_validator(
-                getattr(compilation.artifact, "metadata", {}),
-                compilation.launch_abi,
-            ),
-        )
-        if validator is not None
+    validate_vector = _runtime_vector_validator(compilation)
+    validate_transfer = build_layout_transfer_validator(
+        getattr(compilation.artifact, "metadata", {}), compilation.launch_abi
     )
 
-    if not validators:
-        return None
+    if validate_vector is None or validate_transfer is None:
+        return validate_vector or validate_transfer
 
     def validate(public):
-        for validator in validators:
-            validator(public)
+        extent = validate_vector(public)
+        validate_transfer(public)
+        return extent
 
     return validate
 
@@ -921,7 +959,7 @@ def _runtime_vector_validator(compilation):
     # sizes), so remember every validated binding instead of only the last
     # one; re-running the symbolic checks on each launch dominated the host
     # time of small kernels.
-    validated = set()
+    validated = {}
 
     def validate(public):
         bound = (_binding_value(binding, public) for _symbol, binding in symbols)
@@ -930,7 +968,7 @@ def _runtime_vector_validator(compilation):
         )
 
         if values in validated:
-            return
+            return validated[values]
 
         substitutions = {
             symbol: value for (symbol, _binding), value in zip(symbols, values)
@@ -984,7 +1022,8 @@ def _runtime_vector_validator(compilation):
         if len(validated) >= 64:
             validated.clear()
 
-        validated.add(values)
+        validated[values] = extent
+        return extent
 
     return validate
 

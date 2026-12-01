@@ -13,6 +13,7 @@ import ninetoothed
 import ninetoothed.auto_tuner as auto_tuner
 import ninetoothed.backends.materializers.triton as triton_materializer
 import ninetoothed.compiler.runtime as runtime
+import ninetoothed.language as ntl
 from ninetoothed import Tensor
 from ninetoothed.compiler import DEFAULT_COMPILER, CompileRequest
 from ninetoothed.ir import LaunchABI, LaunchBinding
@@ -27,6 +28,14 @@ def _arrangement(input, other, output):
 
 def _application(input, other, output):
     output = input + other  # noqa: F841
+
+
+def _dynamic_row_arrangement(input, output):
+    return input.tile((1, -1)), output.tile((1,))
+
+
+def _dynamic_row_sum(input, output):
+    output = ntl.sum(input, axis=1)  # noqa: F841
 
 
 def _control_dependent_inplace_arrangement(output):
@@ -1217,6 +1226,39 @@ def test_triton_tuple_configurations_are_benchmarked_and_cached(device, monkeypa
 
     handle(input, other, output)
     assert len(benchmarked) == 2
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("requested_warps", (None, (4, 8, 1)))
+def test_triton_symbolic_row_warps_respect_bound_block(requested_warps, monkeypatch):
+    benchmarked = []
+
+    def benchmark(function, args, kwargs):
+        benchmarked.append(function)
+        function(*args, **kwargs)
+        return float(len(benchmarked))
+
+    monkeypatch.setattr(auto_tuner, "_default_benchmark", benchmark)
+    handle = ninetoothed.make(
+        _dynamic_row_arrangement,
+        _dynamic_row_sum,
+        (Tensor(2), Tensor(1)),
+        backend="triton",
+        kernel_name=f"dynamic_row_warps_{uuid.uuid4().hex}",
+        num_warps=requested_warps,
+    )
+
+    for width, expected_warps, expected_benchmarks in (
+        (32, 1 if requested_warps is None else 4, 0 if requested_warps is None else 3),
+        (33, 4, 3 if requested_warps is None else 6),
+        (32, 1 if requested_warps is None else 4, 3 if requested_warps is None else 6),
+    ):
+        input = torch.randn((43, width), device="cuda")
+        output = torch.empty(43, device=input.device)
+        handle(input, output)
+        torch.testing.assert_close(output, input.sum(dim=1))
+        assert handle._selected_tuning_candidate["num_warps"] == expected_warps
+        assert len(benchmarked) == expected_benchmarks
 
 
 @pytest.mark.parametrize("device", get_available_devices())

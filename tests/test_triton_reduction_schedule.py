@@ -142,6 +142,31 @@ def _request():
     )
 
 
+@pytest.mark.parametrize(
+    ("width", "requested_warps", "expected_warps"),
+    ((17, None, 1), (32, None, 1), (33, None, 4), (17, 4, 4)),
+)
+def test_static_row_vector_default_warps(width, requested_warps, expected_warps):
+    def arrangement(x, out):
+        return x.tile((1, width)), out.tile((1,))
+
+    compilation = DEFAULT_COMPILER.compile(
+        CompileRequest(
+            arrangement=arrangement,
+            application=_row_min,
+            tensors=(Tensor(2), Tensor(1)),
+            backend="triton",
+            num_warps=requested_warps,
+            max_num_configs=1,
+        )
+    )
+
+    assert tuple(
+        candidate["num_warps"]
+        for candidate in compilation.launch_plan.tuning_candidates
+    ) == (expected_warps,)
+
+
 def test_reduction_domain_selects_triton_row_vector_schedule():
     compilation = DEFAULT_COMPILER.compile(_request())
     metadata = compilation.artifact.metadata["ssa_metadata"]
