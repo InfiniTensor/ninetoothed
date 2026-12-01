@@ -1366,6 +1366,26 @@ def _runtime_wrapper(
             return result
         return _first_output(abi, public)
 
+    # Binding an accelerator scalar calls item(), which synchronizes the host
+    # and invalidates an active device graph capture.
+    scalar_sources = {
+        binding.source
+        for binding in abi.kernel_args
+        if binding.kind in {"scalar", "constexpr", "meta"}
+    }
+
+    def can_capture(args, kwargs):
+        public = dict(zip(abi.public_args, args)) | kwargs
+        for name in scalar_sources:
+            value = public.get(name)
+            device = getattr(value, "device", None)
+            if hasattr(value, "item") and getattr(device, "type", device) not in (
+                None, "cpu"
+            ):
+                return False
+        return True
+
+    launch._ninetoothed_can_capture = can_capture
     launch._ninetoothed_prepare = prepare
     launch._ninetoothed_invoke_prepared = invoke
 

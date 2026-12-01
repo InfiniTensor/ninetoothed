@@ -148,3 +148,30 @@ def test_one_element_scalar_binding_uses_current_contents(num_warps):
     scale.fill_(4)
     kernel(x, out, scale)
     torch.testing.assert_close(out, 4 * x)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_tuning_with_device_scalar_preserves_generator(tmp_path, monkeypatch):
+    import ninetoothed.auto_tuner as auto_tuner
+
+    def arrangement(x, scale, out):
+        return x.tile((16,)), scale, out.tile((16,))
+
+    def application(x, scale, out):
+        out = x * scale  # noqa: F841
+
+    monkeypatch.setattr(auto_tuner, "_AUTO_TUNING_CACHE_DIR", tmp_path)
+    kernel = ninetoothed.make(
+        arrangement,
+        application,
+        (Tensor(1), Tensor(0, constexpr=True), Tensor(1)),
+        num_warps=(4, 8),
+        num_stages=1,
+        kernel_name="device_scalar_tuning",
+    )
+    x = torch.ones(16, device="cuda")
+    out = torch.empty_like(x)
+    kernel(x, torch.tensor([3], device="cuda"), out)
+    torch.testing.assert_close(out, 3 * x)
+    # An invalidated capture poisons the default generator even after tuning returns.
+    torch.rand(1, device="cuda")
