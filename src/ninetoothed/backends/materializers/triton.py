@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -519,7 +520,6 @@ def _tuned_runtime_launch(
     validate_bindings=None,
 ):
     from ninetoothed.compiler.runtime import (
-        _VERIFIED_RUNTIME_CALL_CACHE_SIZE,
         _arm_prepared_runtime_launch,
         _empty_launch,
         _first_output,
@@ -530,6 +530,7 @@ def _tuned_runtime_launch(
         _runtime_layout_key,
     )
 
+    lock = threading.RLock()
     active_identity = None
     active = None
     prepared_calls = {}
@@ -550,23 +551,20 @@ def _tuned_runtime_launch(
         if reusable is None:
             return
 
-        layouts.pop(layout, None)
-
-        if len(layouts) >= _VERIFIED_RUNTIME_CALL_CACHE_SIZE:
-            layouts.pop(next(iter(layouts)))
-
-        layouts[layout] = (selected, reusable)
+        with lock:
+            _remember_verified_runtime_call(layouts, layout, (selected, reusable))
 
     def evict(identity, token):
         nonlocal active, active_identity
-        cached = prepared_calls.get(identity)
+        with lock:
+            cached = prepared_calls.get(identity)
 
-        if cached is not None and cached[2].cache_token is token:
-            prepared_calls.pop(identity, None)
+            if cached is not None and cached[2].cache_token is token:
+                prepared_calls.pop(identity, None)
 
-        if active is not None and active[2].cache_token is token:
-            active = None
-            active_identity = None
+            if active is not None and active[2].cache_token is token:
+                active = None
+                active_identity = None
 
     def activate(identity, entry):
         nonlocal active, active_identity
@@ -578,12 +576,8 @@ def _tuned_runtime_launch(
         handle._selected_tuning_candidate = candidates_by_launch[selected]
 
     def select(selection_key, selected):
-        selections.pop(selection_key, None)
-
-        if len(selections) >= _VERIFIED_RUNTIME_CALL_CACHE_SIZE:
-            selections.pop(next(iter(selections)))
-
-        selections[selection_key] = selected
+        with lock:
+            _remember_verified_runtime_call(selections, selection_key, selected)
 
     def remember(identity, selection_key, selected, prepared):
         token = object()
@@ -597,8 +591,9 @@ def _tuned_runtime_launch(
             return None
 
         entry = (selection_key, selected, prepared)
-        _remember_verified_runtime_call(prepared_calls, identity, entry)
-        activate(identity, entry)
+        with lock:
+            _remember_verified_runtime_call(prepared_calls, identity, entry)
+            activate(identity, entry)
 
         return prepared
 
@@ -609,8 +604,9 @@ def _tuned_runtime_launch(
             return None
 
     def launch(*args, **kwargs):
-        active_snapshot = active
-        active_identity_snapshot = active_identity
+        with lock:
+            active_snapshot = active
+            active_identity_snapshot = active_identity
         identity = _runtime_call_identity(args, kwargs)
 
         if (
@@ -628,20 +624,23 @@ def _tuned_runtime_launch(
                 kwargs,
             )
 
-        cached = prepared_calls.pop(identity, None)
+        with lock:
+            cached = prepared_calls.pop(identity, None)
 
         if cached is not None and cached[2].matches(
             args,
             kwargs,
             identity_verified=True,
         ):
-            prepared_calls[identity] = cached
-            activate(identity, cached)
+            with lock:
+                _remember_verified_runtime_call(prepared_calls, identity, cached)
+                activate(identity, cached)
 
             return cached[1]._ninetoothed_invoke_prepared(cached[2], args, kwargs)
 
         layout = _runtime_layout_key(args, kwargs)
-        reuse = layouts.get(layout) if layout is not None else None
+        with lock:
+            reuse = layouts.get(layout) if layout is not None else None
 
         if reuse is not None:
             # Same shapes, strides, dtypes, devices, scalars and aliasing as
@@ -669,20 +668,21 @@ def _tuned_runtime_launch(
         key = tuner._make_arg_key(args, kwargs)
         alias_signature = _runtime_alias_signature(compilation.launch_abi, public)
         selection_key = (key, alias_signature)
-        selected = next(
-            (
-                entry[1]
-                for entry in reversed(tuple(prepared_calls.values()))
-                if entry[0] == selection_key
-            ),
-            None,
-        )
+        with lock:
+            selected = next(
+                (
+                    entry[1]
+                    for entry in reversed(tuple(prepared_calls.values()))
+                    if entry[0] == selection_key
+                ),
+                None,
+            )
 
-        if selected is None and cached is not None and cached[0] == selection_key:
-            selected = cached[1]
+            if selected is None and cached is not None and cached[0] == selection_key:
+                selected = cached[1]
 
-        if selected is None:
-            selected = selections.get(selection_key)
+            if selected is None:
+                selected = selections.get(selection_key)
 
         if selected is None and alias_signature:
             selected = tuner._funcs[0]

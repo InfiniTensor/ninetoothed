@@ -1,6 +1,7 @@
 import functools
 import gc
 import inspect
+import threading
 import uuid
 import weakref
 from types import SimpleNamespace
@@ -572,6 +573,55 @@ def test_layout_replay_preserves_repeated_argument_slots(monkeypatch):
     launch(left, left)
     launch(left, right)
     assert received == [(left, left), (left, right)]
+
+
+def test_concurrent_layout_insertions_evict_safely(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    entered = threading.Event()
+    finished = threading.Event()
+
+    class FirstDtype:
+        def __hash__(self):
+            # Pause only the first eviction, while hashing the oldest key.
+            if armed.is_set() and not entered.is_set():
+                entered.set()
+                finished.wait(1)
+            return 123
+
+    class Kernel:
+        def __getitem__(self, grid):
+            return lambda x: None
+
+    kernel = Kernel()
+    monkeypatch.setitem(globals(), "_prepared_test_kernel", kernel)
+
+    def generated(x):
+        _prepared_test_kernel[(1,)](x)
+
+    abi = LaunchABI(
+        public_args=("x",),
+        kernel_args=(LaunchBinding(name="x", kind="tensor", source="x"),),
+    )
+    prepare = triton_materializer._triton_prepare_invocation(generated, kernel)
+    launch = runtime._verified_runtime_launch(
+        runtime._runtime_wrapper(generated, abi, prepare_invocation=prepare)
+    )
+    armed = threading.Event()
+    capacity = runtime._VERIFIED_RUNTIME_CALL_CACHE_SIZE
+    for size in range(1, capacity + 1):
+        launch(_FakeTensor((size,), dtype=FirstDtype() if size == 1 else "float32"))
+
+    armed.set()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(launch, _FakeTensor((capacity + 1,)))
+        # An eviction that does not hash the old key needs no interleaving.
+        entered.wait(1)
+        try:
+            launch(_FakeTensor((capacity + 2,)))
+        finally:
+            finished.set()
+        pending.result()
 
 
 def test_triton_direct_winner_reuses_verified_binding_and_restores_aba(monkeypatch):

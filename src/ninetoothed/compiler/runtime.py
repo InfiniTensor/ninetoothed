@@ -7,6 +7,7 @@ import shutil
 import struct
 import sys
 import tempfile
+import threading
 import weakref
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -1055,6 +1056,7 @@ def _reusable_layout_launch(prepared):
 
 
 def _verified_runtime_launch(launch):
+    lock = threading.RLock()
     active_identity = None
     active = None
     prepared_calls = {}
@@ -1066,23 +1068,20 @@ def _verified_runtime_launch(launch):
         if reusable is None:
             return
 
-        layouts.pop(layout, None)
-
-        if len(layouts) >= _VERIFIED_RUNTIME_CALL_CACHE_SIZE:
-            layouts.pop(next(iter(layouts)))
-
-        layouts[layout] = reusable
+        with lock:
+            _remember_verified_runtime_call(layouts, layout, reusable)
 
     def evict(identity, token):
         nonlocal active, active_identity
-        cached = prepared_calls.get(identity)
+        with lock:
+            cached = prepared_calls.get(identity)
 
-        if cached is not None and cached.cache_token is token:
-            prepared_calls.pop(identity, None)
+            if cached is not None and cached.cache_token is token:
+                prepared_calls.pop(identity, None)
 
-        if active is not None and active.cache_token is token:
-            active = None
-            active_identity = None
+            if active is not None and active.cache_token is token:
+                active = None
+                active_identity = None
 
     def activate(identity, prepared):
         nonlocal active, active_identity
@@ -1098,14 +1097,16 @@ def _verified_runtime_launch(launch):
         prepared = _arm_prepared_runtime_launch(prepared, collected, token)
 
         if prepared is not None:
-            _remember_verified_runtime_call(prepared_calls, identity, prepared)
-            activate(identity, prepared)
+            with lock:
+                _remember_verified_runtime_call(prepared_calls, identity, prepared)
+                activate(identity, prepared)
 
         return prepared
 
     def verified(*args, **kwargs):
-        active_snapshot = active
-        active_identity_snapshot = active_identity
+        with lock:
+            active_snapshot = active
+            active_identity_snapshot = active_identity
         call_key = (
             active_snapshot.guard.call_key(args, kwargs)
             if active_snapshot is not None
@@ -1134,7 +1135,8 @@ def _verified_runtime_launch(launch):
                 kwargs,
             )
 
-        cached = prepared_calls.pop(identity, None)
+        with lock:
+            cached = prepared_calls.pop(identity, None)
 
         if cached is not None and cached.matches(
             args,
@@ -1142,13 +1144,15 @@ def _verified_runtime_launch(launch):
             identity_verified=True,
             call_key=call_key,
         ):
-            prepared_calls[identity] = cached
-            activate(identity, cached)
+            with lock:
+                _remember_verified_runtime_call(prepared_calls, identity, cached)
+                activate(identity, cached)
 
             return cached.invoker(cached, args, kwargs)
 
         layout = _runtime_layout_key(args, kwargs)
-        reuse = layouts.get(layout) if layout is not None else None
+        with lock:
+            reuse = layouts.get(layout) if layout is not None else None
 
         if reuse is not None:
             return reuse.invoker(reuse, args, kwargs)
