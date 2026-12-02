@@ -4,8 +4,9 @@
 > 上一轮只有 0.994x / 1.021x，本轮系统性搜索"昂贵循环不变表达式 + 高 trip count"能否让
 > LICM 在真实 Triton/NVVM 上产生明显 wall-clock 加速（目标 ≥1.2x，最好 ≥1.5x）。
 >
-> **结论（诚实）**：在 RTX 5090 + Triton 3.9 上，系统覆盖 5 类场景、约 25 组配置、
+> **结论（诚实）**：在 RTX 5090 + Triton 3.9 上，系统覆盖 6 类场景、27 组配置、
 > trip count 1→1024、不变链 1→256 个超越函数、常量根与 runtime 根两种，
+> 外加循环不变 `ntl.dot`（MMA）场景，
 > **未发现任何 ≥1.2x 的 wall-clock 加速**；最大观测 1.0065x，全部在噪声内。
 > 根因经 PTX 硬证据确认：**Triton/NVVM 编译器自身已经把循环不变表达式外提**，
 > 因此无论 NineToothed 的 SSA LICM 是否开启，最终 PTX 完全一致。这一结论比"空口说通用性好"
@@ -100,7 +101,22 @@
 
 （rt_exp512 触发 Triton 编译递归深度上限，未计入。）
 
-**统计**：25 组有效配置，speedup 范围 **0.946x – 1.0065x**，
+### D. 最终补充角度：循环不变的 `ntl.dot`（MMA）场景（lead 止损线后加测）
+
+LLVM/NVVM 通常不对 MMA（内联汇编）做 LICM，因此这是"SSA LICM 可能拿到墙钟收益"的
+最后一个合理角度。用 `ninetoothed.make` + 真实 GEMM tiling（BLOCK_M=N=64, BLOCK_K=64，
+K=4096 → **64 trip**）测两组：
+
+| 场景 | SSA hoist 数 | baseline ms | LICM ms | speedup | max_abs_diff |
+|---|---|---|---|---|---|
+| `invariant_dot`（循环内不变 `ntl.dot(lhs[0], rhs[0])`） | 2 | 0.02459 | 0.02459 | **1.000x** | 0.0 |
+| `dot_with_exp`（不变 exp 标量喂给每轮 `ntl.dot`） | 4 | 0.04250 | 0.04253 | **0.9993x** | 0.0 |
+
+SSA 层看：`linalg.dot` 的 `pure_expression=False`，LICM **不会外提 dot 本身**，
+只外提其周围的不变纯表达式（hoist 2/4）；而 NVVM 对 MMA 循环亦有自身的调度处理，
+两组 PTX/墙钟同样无差异。至此"昂贵不变表达式 + 高 trip count + MMA"三类角度全部覆盖。
+
+**统计**：27 组有效配置，speedup 范围 **0.946x – 1.0065x**，
 中位数 ≈ 1.000x，没有任何一组达到 1.2x；所有差异均在 do_bench 噪声量级。
 所有组 baseline 与 LICM 输出 `torch.equal=True`、`max_abs_diff=0.0`、`both_finite=True`。
 
@@ -154,9 +170,10 @@ wall-clock 自然相同。这是"LICM 价值在前端 IR 层而非此 GPU 后端
 建议把 GPU 延迟段落改写为：
 
 > **GPU wall-clock latency — systematically characterized on RTX 5090 (Triton 3.9).**
-> We searched 25 configurations across 5 scenario families (constant/literal and
+> We searched 27 configurations across 6 scenario families (constant/literal and
 > runtime-shape-rooted invariant chains of 1–256 transcendental ops: exp, sqrt,
-> log, tanh, rsqrt, fast_powf), trip counts 1/256/1024, using real generated
+> log, tanh, rsqrt, fast_powf; plus loop-invariant `ntl.dot` MMA), trip counts
+> 1/64/256/1024, using real generated
 > kernels and `triton.testing.do_bench` (7 trials, median). Outputs are bit-identical
 > (max_abs_diff = 0.0) in every case. No configuration exceeds 1.007x; the median
 > speedup is ≈1.000x. We dump the PTX and find the cause: Triton/NVVM already hoists
@@ -176,7 +193,8 @@ wall-clock 自然相同。这是"LICM 价值在前端 IR 层而非此 GPU 后端
 - 原始 JSON 已 pull 到 workspace 归档：
   `LICM_wallclock_p2_bench_results3.json`（1-trip）、`...4.json`（256/1024-trip 常量根）、
   `...5.json`（256/1024-trip runtime 根）、`...bench7_results.json`（fast_powf）、
-  `...final_results.json`（256/512 长链）、`...ptx_counts.json`（PTX 指令计数）。
+  `...final_results.json`（256/512 长链）、`...ptx_counts.json`（PTX 指令计数）、
+  `...p2_dotbench_results.json`（`ntl.dot` MMA 场景）。
   容器侧原始 PTX 在 `/tmp/ntcheck/ptx_rt_exp{4,64,128}_{base,licm}_0.ptx`。
 
 ## 7. PR#268 body 更新状态（已完成）
@@ -186,10 +204,16 @@ wall-clock 自然相同。这是"LICM 价值在前端 IR 层而非此 GPU 后端
   经 REST API `PATCH /repos/InfiniTensor/ninetoothed/pulls/268`（
   `gh api -X PATCH ... --input pr_patch.json`）写入 v3 body，返回 body 长度 5317，
   并已回读确认包含 "systematically characterized on RTX 5090 (Triton 3.9)" /
-  "25 configurations" / PTX 根因段落。
+  "27 configurations" / PTX 根因段落（首推时为 25 组，后补 `ntl.dot` 2 组并再次 PATCH 到 27）。
   - 注意：`gh pr edit` 走 GraphQL 需要 `read:org` scope（token 缺），故改用 REST API 成功。
   - PR head 仍为 `2026-autumn-lkhhfd1-1-2` @ `e2167497`，state=OPEN，CI 不受 body 更新影响。
   - 原 body 备份：`九齿1-2_PR_body_v2_remote_backup.md`。
-- **待 lead 决定**：是否在仓库里新增一份 markdown 报告文件并用 Git Data API 推 commit
-  （本 workspace 的 `九齿1-2_LICM_wallclock深度搜索_2026-12-02.md` 已是成稿）；
-  Gemini report 更新需要其对应登录态/凭据，本子代理无对应入口，留给 lead。
+- **报告 commit 已推送成功**：经 Git Data API（blob→tree→commit→ref）推到 fork
+  `lkhhfd1/ninetoothed` 分支 `2026-autumn-lkhhfd1-1-2`（PR#268 的 head 分支），
+  新 head = **`5120b0b334bc8a733123a3b96c3f5e4c3fb2ca98`**，
+  commit message `docs(licm): add RTX5090 wall-clock search and PTX root-cause report`，
+  新增文件 `docs/licm_wallclock_rtx5090_2026-12-02.md`（11453 bytes）。
+  已回读确认 PR#268 head SHA 更新为该 commit、state=open、body 含 PTX 段。
+  - 注意：上游 `InfiniTensor/ninetoothed` 无写权限（POST blobs 404），故推到本人 fork；
+    PR head 分支自动跟随 fork。HONOR_CODE.md / REFERENCE.md 未改动，署名保留。
+- **待 lead 决定**：Gemini report 更新需要其对应登录态/凭据，本子代理无对应入口，留给 lead。
