@@ -639,18 +639,22 @@ def test_concurrent_layout_insertions_evict_safely(monkeypatch):
     )
     armed = threading.Event()
     capacity = runtime._VERIFIED_RUNTIME_CALL_CACHE_SIZE
+
     for size in range(1, capacity + 1):
         launch(_FakeTensor((size,), dtype=FirstDtype() if size == 1 else "float32"))
 
     armed.set()
+
     with ThreadPoolExecutor(max_workers=1) as pool:
         pending = pool.submit(launch, _FakeTensor((capacity + 1,)))
         # An eviction that does not hash the old key needs no interleaving.
         entered.wait(1)
+
         try:
             launch(_FakeTensor((capacity + 2,)))
         finally:
             finished.set()
+
         pending.result()
 
 
@@ -1237,6 +1241,7 @@ def test_triton_symbolic_row_warps_respect_bound_block(requested_warps, monkeypa
     def benchmark(function, args, kwargs):
         benchmarked.append(function)
         function(*args, **kwargs)
+
         return float(len(benchmarked))
 
     monkeypatch.setattr(auto_tuner, "_default_benchmark", benchmark)
@@ -1429,7 +1434,9 @@ def test_row_vector_validator_does_not_cache_the_tensor_owner():
     ref = weakref.ref(width)
     validator({"width": width})
     width.fill_(32)
+
     with pytest.raises(triton_materializer.RowVectorExtentError):
         validator({"width": width})
+
     del width
     assert ref() is None

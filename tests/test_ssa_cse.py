@@ -55,9 +55,7 @@ def test_duplicate_pure_operations_are_merged_and_uses_renamed():
 def test_cse_keeps_distinct_public_results():
     first = _op("arith.add", ("x", "y"), "%first")
     second = _op("arith.add", ("x", "y"), "%second")
-    program = replace(
-        _program(first, second), outputs=first.results + second.results
-    )
+    program = replace(_program(first, second), outputs=first.results + second.results)
     ssa.verify_program(program, strict_types=True)
     optimized, _ = eliminate_common_subexpressions(program)
     ssa.verify_program(optimized, strict_types=True)
@@ -393,8 +391,11 @@ def test_wide_rows_validate_output_before_scalar_fallback(monkeypatch, output_sh
     x = torch.empty(2, (1 << 20) + 1, device="cuda")
     out = torch.empty(output_shape, device="cuda")
     monkeypatch.setattr(
-        DEFAULT_COMPILER, "materialize", lambda *a, **kw: pytest.fail("entered fallback")
+        DEFAULT_COMPILER,
+        "materialize",
+        lambda *a, **kw: pytest.fail("Entered fallback."),
     )
+
     with pytest.raises(ValueError, match="do not match"):
         kernel(x, out)
 
@@ -431,6 +432,7 @@ def test_aot_does_not_emit_a_row_schedule_that_requires_jit_shape_checks(
         raise SignatureReady
 
     monkeypatch.setattr(triton, "_ensure_aot_library", check_signature)
+
     with pytest.raises(SignatureReady):
         DEFAULT_COMPILER.materialize(compilation, output_dir=tmp_path, mode="aot")
 

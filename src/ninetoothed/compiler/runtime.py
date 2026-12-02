@@ -992,6 +992,7 @@ def _runtime_layout_key(args, kwargs):
             # Nested/jagged tensors carry symbolic sizes and owner offsets;
             # leave them to the fully verified path.
             device = getattr(value, "device", None)
+
             if device is None or getattr(value, "is_nested", False):
                 return None
 
@@ -1026,7 +1027,8 @@ def _runtime_layout_key(args, kwargs):
         for first in range(len(spans))
         for second in range(first + 1, len(spans))
         if spans[first][2] == spans[second][2]
-        or spans[first][0] < spans[second][1] and spans[second][0] < spans[first][1]
+        or spans[first][0] < spans[second][1]
+        and spans[second][0] < spans[first][1]
     )
 
     return len(args), tuple(kwargs), tuple(parts), overlaps
@@ -1035,6 +1037,7 @@ def _runtime_layout_key(args, kwargs):
 def _layout_replay_guard(layout, args, kwargs):
     """Check a validated layout without rebuilding its key or tensor spans."""
     torch = sys.modules.get("torch")
+
     if torch is None:
         return None
 
@@ -1042,6 +1045,7 @@ def _layout_replay_guard(layout, args, kwargs):
     npos, names, parts, overlaps = layout
     tensors = []
     literals = []
+
     for index, (value, part) in enumerate(
         zip((*args, *kwargs.values()), parts, strict=True)
     ):
@@ -1075,15 +1079,19 @@ def _layout_replay_guard(layout, args, kwargs):
             return False
 
         values = (*args, *kwargs.values()) if names else args
+
         for index, expected_type, key in literals:
             value = values[index]
+
             if type(value) is not expected_type or _runtime_literal_key(value) != key:
                 return False
 
         starts = []
         ends = []
+
         for index, shape, stride, dtype, device, span in tensors:
             value = values[index]
+
             if (
                 type(value) is not tensor_type
                 or value.layout is not strided
@@ -1107,9 +1115,8 @@ def _layout_replay_guard(layout, args, kwargs):
 
         for i, j, first, second, expected in pairs:
             same = values[first] is values[second]
-            if same or (
-                starts[i] < ends[j] and starts[j] < ends[i]
-            ):
+
+            if same or (starts[i] < ends[j] and starts[j] < ends[i]):
                 if same is not expected:
                     return False
             elif expected is not None:
@@ -1132,8 +1139,7 @@ def _reusable_layout_launch(prepared):
             contract.scalar_value is not None for contract in prepared.guard.positional
         )
         or any(
-            contract.scalar_value is not None
-            for _, contract in prepared.guard.keywords
+            contract.scalar_value is not None for _, contract in prepared.guard.keywords
         )
     ):
         return None
@@ -1159,13 +1165,16 @@ def _verified_runtime_launch(launch):
             return
 
         guard = _layout_replay_guard(layout, args, kwargs)
+
         with lock:
             _remember_verified_runtime_call(layouts, layout, reusable)
+
             if guard is not None:
                 active_layout = (guard, reusable)
 
     def evict(identity, token):
         nonlocal active, active_identity
+
         with lock:
             cached = prepared_calls.get(identity)
 
@@ -1198,12 +1207,14 @@ def _verified_runtime_launch(launch):
 
     def verified(*args, **kwargs):
         recent = active_layout
+
         if recent is not None and recent[0](args, kwargs):
             return recent[1].invoker(recent[1], args, kwargs)
 
         with lock:
             active_snapshot = active
             active_identity_snapshot = active_identity
+
         call_key = (
             active_snapshot.guard.call_key(args, kwargs)
             if active_snapshot is not None
@@ -1248,6 +1259,7 @@ def _verified_runtime_launch(launch):
             return cached.invoker(cached, args, kwargs)
 
         layout = _runtime_layout_key(args, kwargs)
+
         with lock:
             reuse = layouts.get(layout) if layout is not None else None
 
@@ -1473,11 +1485,14 @@ def _runtime_wrapper(
 
     def can_capture(args, kwargs):
         public = dict(zip(abi.public_args, args)) | kwargs
+
         for name in scalar_sources:
             value = public.get(name)
             device = getattr(value, "device", None)
+
             if hasattr(value, "item") and getattr(device, "type", device) not in (
-                None, "cpu"
+                None,
+                "cpu",
             ):
                 return False
         return True

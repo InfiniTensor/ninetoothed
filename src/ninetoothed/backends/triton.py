@@ -40,14 +40,17 @@ def default_cuda_row_vector_extent(metadata, requested_warps):
         return None
 
     profile = metadata["target"]["profile"]
+
     if profile["name"] != "generic" and profile["accelerator_vendor"] != "nvidia":
         return None
 
     schedule = metadata["ssa_schedule"]
+
     if schedule.get("num_warps") != DEFAULT_ROW_VECTOR_WARPS:
         return None
 
     reduction = schedule["reduction"]
+
     if reduction["mode"] == "row-vector":
         return reduction["extent"]
 
@@ -84,6 +87,7 @@ class TritonOptimizeSchedule(OptimizeSchedule):
             return program
 
         schedule["rows_per_program"] = rows
+
         if schedule.get("num_warps") == DEFAULT_ROW_VECTOR_WARPS:
             schedule["num_warps"] = 4
         return replace(
@@ -214,6 +218,7 @@ def independent_rows_per_program(program, schedule, context):
     reduction = schedule.get("reduction", {})
     extent = str(reduction.get("extent", ""))
     profile = context.resolved_target.platform
+
     if (
         context.kernel_metadata.get("caller") != "torch"
         or (profile.name != "generic" and profile.accelerator_vendor != "nvidia")
@@ -227,6 +232,7 @@ def independent_rows_per_program(program, schedule, context):
 
     operations = program.blocks[0].operations
     store = operations[-1]
+
     if (
         store.opcode != "mem.store"
         or set(store.attrs) - {"target", "target_shape"}
@@ -254,11 +260,13 @@ def independent_rows_per_program(program, schedule, context):
     result = reduction["reductions"][0]
     shape = tuple(reduction["result_shape"])
     inputs = {value.name: value.type.shape for value in program.inputs}
+
     if inputs.get(store.operands[1]) != shape:
         return 1
 
     # The epilogue must consume the reduced rows, never reindex the input tile.
     available = {name for name, dims in inputs.items() if not dims}
+
     for op in operations[:-1]:
         if op.results and op.results[0].name == result:
             available.add(result)
@@ -268,12 +276,14 @@ def independent_rows_per_program(program, schedule, context):
         ):
             if all(value.type.shape in {(), shape} for value in op.results):
                 available.update(value.name for value in op.results)
+
     if store.operands[0] not in available:
         return 1
 
     # Use a bounded power-of-two rectangle; one CTA can share layout decoding
     # and launch overhead across many independent rows.
     lanes = 1 << (int(extent) - 1).bit_length()
+
     return min(128, 1024 // lanes)
 
 

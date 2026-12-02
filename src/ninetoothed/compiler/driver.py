@@ -819,6 +819,7 @@ def _triton_tuning_candidates(
         default=4,
     )
     extent = default_cuda_row_vector_extent(metadata, request.num_warps)
+
     if extent is not None and extent.isdecimal() and 0 < int(extent) <= CUDA_WARP_SIZE:
         # The next-power-of-two vector BLOCK fits in a single warp.
         warps = (1,)

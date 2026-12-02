@@ -123,6 +123,7 @@ def _samples(measure, calls, min_total_ms):
 
 def _graph_benchmark(function, args, kwargs, runtime, min_total_ms):
     can_capture = getattr(function, "_ninetoothed_can_capture", None)
+
     if can_capture is not None and not can_capture(args, kwargs):
         raise NotImplementedError("This call requires a host scalar read.")
 

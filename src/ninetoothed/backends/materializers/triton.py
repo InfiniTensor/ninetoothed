@@ -137,6 +137,7 @@ def _jit_matrix_layout(compilation):
     """Specialize tiled matrix products on exact JIT-bound shapes and strides."""
     artifact = compilation.artifact
     kernel = compilation.kernel
+
     if not artifact.metadata.get("program_mode", {}).get("block") or any(
         spec.jagged_dim is not None for spec in kernel.tensors
     ):
@@ -154,6 +155,7 @@ def _jit_matrix_layout(compilation):
         for binding in compilation.launch_abi.kernel_args
         if binding.kind in {"shape", "stride"}
     ).intersection(kernel.metadata.get("runtime_shape_params", ()))
+
     if not params:
         return compilation
 
@@ -166,6 +168,7 @@ def _jit_matrix_layout(compilation):
         for node in ast.parse(source).body
         if isinstance(node, ast.FunctionDef) and node.name == name
     )
+
     if not any(
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
@@ -177,6 +180,7 @@ def _jit_matrix_layout(compilation):
         return compilation
 
     lines = source.splitlines(keepends=True)
+
     for arg in reversed(function.args.args):
         if arg.arg in params and arg.annotation is None:
             lineno = arg.end_lineno - 1
@@ -192,6 +196,7 @@ def _jit_matrix_layout(compilation):
         artifact,
         sources=dict(artifact.sources) | {artifact.primary_source_name: "".join(lines)},
     )
+
     return replace(compilation, artifact=artifact)
 
 
@@ -353,6 +358,7 @@ def _single_warp_row_selector(compilation, candidates, validate_bindings):
     extent = default_cuda_row_vector_extent(
         compilation.artifact.metadata, compilation.request.num_warps
     )
+
     if extent is None or extent.isdecimal():
         return None
 
@@ -367,6 +373,7 @@ def _single_warp_row_selector(compilation, candidates, validate_bindings):
     single_warp = next(
         (launch for launch, c in candidates.items() if c["num_warps"] == 1), None
     )
+
     if single_warp is None:
         return None
 
@@ -497,6 +504,7 @@ def _prepare_cached_triton_runner(kernel, grid, args, kwargs, tensor_indices):
     # contracts below; other backends/releases use their ordinary JIT binder.
     triton = sys.modules.get("triton")
     torch = sys.modules.get("torch")
+
     if (
         triton is None
         or triton.__version__ != "3.5.1"
@@ -516,6 +524,7 @@ def _prepare_cached_triton_runner(kernel, grid, args, kwargs, tensor_indices):
 
     for index in tensor_indices:
         value = args[index]
+
         if type(value) is not torch.Tensor or kernel.params[index].is_constexpr:
             return None
     return _cached_triton_runner(kernel, grid, kwargs)
@@ -711,6 +720,7 @@ def _triton_prepare_invocation(function, kernel):
             return InvocationPlan(planned_call, True)
 
         cached_runner = None
+
         if all(isinstance(value, Literal) for _, value in planned_kwargs):
             cached_runner = _prepare_cached_triton_runner(
                 kernel,
@@ -723,6 +733,7 @@ def _triton_prepare_invocation(function, kernel):
                     if isinstance(value, CallRef)
                 ),
             )
+
         direct_call = build_direct_invocation(
             cached_runner if cached_runner is not None else bound_kernel,
             planned_args,
@@ -838,6 +849,7 @@ def _tuned_runtime_launch(
 
     def remember_layout(layout, selected, prepared, args, kwargs):
         nonlocal active_layout
+
         if layout is None:
             return
 
@@ -847,13 +859,16 @@ def _tuned_runtime_launch(
             return
 
         guard = _layout_replay_guard(layout, args, kwargs)
+
         with lock:
             _remember_verified_runtime_call(layouts, layout, (selected, reusable))
+
             if guard is not None:
                 active_layout = (guard, selected, reusable)
 
     def evict(identity, token):
         nonlocal active, active_identity
+
         with lock:
             cached = prepared_calls.get(identity)
 
@@ -889,6 +904,7 @@ def _tuned_runtime_launch(
             return None
 
         entry = (selection_key, selected, prepared)
+
         with lock:
             _remember_verified_runtime_call(prepared_calls, identity, entry)
             activate(identity, entry)
@@ -903,13 +919,16 @@ def _tuned_runtime_launch(
 
     def launch(*args, **kwargs):
         recent = active_layout
+
         if recent is not None and recent[0](args, kwargs):
             record(recent[1])
+
             return recent[2].invoker(recent[2], args, kwargs)
 
         with lock:
             active_snapshot = active
             active_identity_snapshot = active_identity
+
         identity = _runtime_call_identity(args, kwargs)
 
         if (
@@ -942,6 +961,7 @@ def _tuned_runtime_launch(
             return cached[1]._ninetoothed_invoke_prepared(cached[2], args, kwargs)
 
         layout = _runtime_layout_key(args, kwargs)
+
         with lock:
             reuse = layouts.get(layout) if layout is not None else None
 
@@ -971,6 +991,7 @@ def _tuned_runtime_launch(
         key = tuner._make_arg_key(args, kwargs)
         alias_signature = _runtime_alias_signature(compilation.launch_abi, public)
         selection_key = (key, alias_signature)
+
         with lock:
             selected = next(
                 (
@@ -989,6 +1010,7 @@ def _tuned_runtime_launch(
 
         if selected is None and select_for_layout is not None:
             selected = select_for_layout(public)
+
             if selected is not None:
                 select(selection_key, selected)
 
@@ -1074,6 +1096,7 @@ def _triton_specialization_key(compilation, args, kwargs):
             continue
 
         value = public[binding.source]
+
         if hasattr(value, "item"):
             value = value.item()
 
@@ -1114,6 +1137,7 @@ def _runtime_binding_validator(compilation):
     def validate(public):
         extent = validate_vector(public)
         validate_transfer(public)
+
         return extent
 
     return validate
@@ -1131,6 +1155,7 @@ class RowVectorExtentError(ValueError):
 def _requires_checked_row_vector(artifact):
     schedule = getattr(artifact, "metadata", {}).get("ssa_schedule", {})
     reduction = schedule.get("reduction", {})
+
     return reduction.get("mode") == "row-vector" and reduction.get("shape_constraints")
 
 
@@ -1140,6 +1165,7 @@ def _scalar_fallback_request(compilation):
         name: dict(value) for name, value in (request.pass_options or {}).items()
     }
     options.setdefault("ssa.analyze_effects", {})["symbolic_store_row_vector"] = False
+
     return replace(request, pass_options=options)
 
 
@@ -1291,6 +1317,7 @@ def _runtime_vector_validator(compilation):
             validated.clear()
 
         validated[values] = extent
+
         return extent
 
     return validate

@@ -120,6 +120,7 @@ def test_native_static_launch_does_not_replay_old_pointers():
 
     def record(pointer, stream):
         addresses.append(pointer.value)
+
         return 0
 
     launch = _cuda_wrapper(record, abi, ())
@@ -229,6 +230,7 @@ def test_compiled_replay_checks_alignment_and_uses_current_stream(monkeypatch):
 
         def launched(gx, gy, gz, stream, *args):
             streams.append(stream)
+
             return launch(gx, gy, gz, stream, *args)
 
         self.launch = launched
@@ -239,10 +241,12 @@ def test_compiled_replay_checks_alignment_and_uses_current_stream(monkeypatch):
 
     def counted(*args, **kwargs):
         runs.append(kwargs)
+
         return run(*args, **kwargs)
 
     monkeypatch.setattr(kernel._kernel, "run", counted)
     stream = torch.cuda.Stream()
+
     with torch.cuda.stream(stream):
         for x in (aligned, aligned, unaligned, unaligned, aligned):
             out = torch.empty_like(y)

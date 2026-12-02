@@ -470,10 +470,12 @@ def _render_source(
         else 1
     )
     packed_row_count = None
+
     if rows_per_program > 1:
         reduction_schedule = dict(reduction_schedule) | {
             "rows_per_program": rows_per_program,
         }
+
     native_block_program = bool(
         target.can_emit_native_matmul(kernel)
         and split_outer_inner
@@ -518,6 +520,7 @@ def _render_source(
             group=row_group if group_mapping == "cooperative-loop" else None,
             packed=rows_per_program > 1,
         )
+
         if rows_per_program > 1:
             packed_row_count = grid_total
             grid_total = (
@@ -1223,10 +1226,12 @@ def _emit_operation(op: ssa.Operation, ctx: _EmitContext) -> None:
                 if indexed_store or extract_indices
                 else _mask_for_axes(_value_axes(tensor, ctx), ctx)
             )
+
             if _packed_rows(ctx) > 1:
                 # Clamped tail rows may read the final row but must not write it.
                 base_mask = "nt_row_active"
                 store_index = f"({store_index}) + 0 * nt_packed_row"
+
             mask = _store_mask(
                 ctx.target,
                 base_mask,
@@ -2791,6 +2796,7 @@ def _load_tensor_at(
             else _index_expr_is_vector(source_index, ctx)
         ):
             source_index = f"({source_index}) + 0 * ({ctx.reduction_lane})"
+
         if _packed_rows(ctx) > 1:
             source_index = f"({source_index}) + 0 * nt_packed_row"
     elif extract_indices:

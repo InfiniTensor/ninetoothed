@@ -387,6 +387,7 @@ def _refresh_schedule_contract(previous, current, context):
     group = schedule.get("row_group", {})
 
     rows_per_program = schedule.get("rows_per_program", 1)
+
     if rows_per_program > 1 and not invalid:
         from ninetoothed.backends.triton import independent_rows_per_program
 

@@ -142,6 +142,7 @@ def test_jit_layout_constants_for_single_schedule_high_rank_dot():
         torch.randint(-2, 3, (1, 1, 32, 32), device="cuda").half() for _ in range(2)
     )
     out = torch.empty_like(a)
+
     for lhs in (a, a.transpose(-1, -2), a):
         kernel(lhs, b, out)
         torch.testing.assert_close(out, lhs @ b, rtol=0, atol=0)
