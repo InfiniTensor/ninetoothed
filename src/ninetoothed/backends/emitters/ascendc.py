@@ -510,6 +510,14 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
                     )
                 elif lhs in constants or lhs in scalar_params:
                     text = constants.get(lhs, f"({type_name})({lhs})")
+                    # Compares accepts the vector first; swapping operands also
+                    # reverses ordered comparisons (equality is symmetric).
+                    mode = {
+                        "CMPMODE::LT": "CMPMODE::GT",
+                        "CMPMODE::LE": "CMPMODE::GE",
+                        "CMPMODE::GT": "CMPMODE::LT",
+                        "CMPMODE::GE": "CMPMODE::LE",
+                    }.get(mode, mode)
                     lines.append(
                         f"AscendC::Compares({dst}, {b}, {text}, {mode}, nt_n);"
                     )
@@ -663,7 +671,7 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
 const int64_t nt_chunk = (({total}) + nt_block_total - 1) / nt_block_total;
 const int64_t nt_begin = (int64_t)GetBlockIdx() * nt_chunk;
 const int64_t nt_end = nt_begin + nt_chunk < ({total}) ? nt_begin + nt_chunk : ({total});
-if (nt_chunk % {tile} == 0 && (({total}) % {tile} == 0 || nt_end == ({total}))) {{
+if (nt_chunk % {tile} == 0 && ({total}) % {tile} == 0) {{
     AscendC::TPipe pipe;
 {input_decls}
 {out_decls}

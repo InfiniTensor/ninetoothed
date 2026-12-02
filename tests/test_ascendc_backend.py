@@ -47,6 +47,10 @@ def _compare(x, out):
     out = ntl.where(x > 0, x, ntl.where(x < 0, -x, ntl.where(x == 0, 1, 100)))  # noqa: F841
 
 
+def _compare_scalar_left(x, out):
+    out = ntl.where(0.5 < x, x, 0.0)  # noqa: F841
+
+
 def _absolute(x, out):
     out = ntl.abs(x)  # noqa: F841
 
@@ -177,6 +181,8 @@ def test_ascendc_flat_elementwise_vector_lowering():
     assert ", 2, 4096 * sizeof(float)" in source
     # The champion FP32 Add tile is 4096 elements.
     assert "nt_chunk % 4096 == 0" in source
+    # A partial final block must use scalar fallback, not skip its tail.
+    assert "% 4096 == 0 || nt_end" not in source
     # Scalar GM access remains available as the tail/unsupported fallback.
     assert "return base[index];" in source
 
@@ -207,6 +213,15 @@ def test_ascendc_flat_elementwise_vector_lowering():
     assert "CMPMODE::GT" in source
     assert "AscendC::SELMODE::VSEL_TENSOR_TENSOR_MODE" in source
 
+    source = lower(
+        _arrangement,
+        _compare_scalar_left,
+        tuple(nt.Tensor(shape=(262143,), dtype=nt.float32) for _ in range(2)),
+        backend="ascendc",
+    ).primary_source
+    assert "AscendC::Compares(" in source
+    assert "CMPMODE::GT" in source
+
     # Mask buffers are uint8 bit vectors, so bitwise ops count bytes not elements.
     source = lower(
         _arrangement,
@@ -233,6 +248,42 @@ def test_ascendc_flat_elementwise_vector_lowering():
         kernel_name="ascendc_reduce",
     ).primary_source
     assert "nt_arena" not in source
+
+
+def test_ascendc_vector_tail_and_scalar_left_on_npu():
+    import torch
+
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("NPU device required")
+
+    kernel = nt.make(
+        _arrangement,
+        _compare_scalar_left,
+        (nt.Tensor(1, dtype=nt.float32),) * 2,
+        backend="ascendc",
+        max_num_configs=1,
+    )
+    increment = nt.make(
+        _arrangement,
+        _increment,
+        (nt.Tensor(1, dtype=nt.float32),) * 2,
+        backend="ascendc",
+        max_num_configs=1,
+    )
+    for size in (262143, 262144, 262145, 524287, 524288, 524289):
+        x = torch.linspace(0, 1, size, device="npu")
+        out = torch.full_like(x, -123)
+        increment(x, out)
+        torch.npu.synchronize()
+        torch.testing.assert_close(out, x + 1, rtol=0, atol=0)
+    for size in (262143, 262144, 262145):
+        x = torch.linspace(0, 1, size, device="npu")
+        out = torch.empty_like(x)
+        out.fill_(-123)
+        kernel(x, out)
+        torch.npu.synchronize()
+        torch.testing.assert_close(out, torch.where(x > 0.5, x, 0), rtol=0, atol=0)
 
 
 def test_ascendc_jit_aot_reload_and_numerics(tmp_path):
