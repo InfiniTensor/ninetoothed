@@ -493,23 +493,10 @@ def _ascendc_support(context: ModuleRenderContext, body: str) -> str:
 // is separately bounded at UB - 256 bytes; all GM accesses use DMA, not DCache.
 
 template<class T> __aicore__ inline T nt_dma_load(const __gm__ T* base, int64_t index) {
- LocalTensor<uint8_t> scratch(TPosition::VECCALC, 192*1024-128, 32);
- GlobalTensor<uint8_t> gm; gm.SetGlobalBuffer((__gm__ uint8_t *)(base+index));
- DataCopyExtParams copy{1,(uint32_t)sizeof(T),0,0,0};
- DataCopyPadExtParams<uint8_t> pad{false,0,0,0};
- SetFlag<HardEvent::S_MTE2>(0); WaitFlag<HardEvent::S_MTE2>(0);
- DataCopyPad(scratch,gm,copy,pad);
- SetFlag<HardEvent::MTE2_S>(0); WaitFlag<HardEvent::MTE2_S>(0);
- return *((__ubuf__ T *)scratch.GetPhyAddr());
+ return base[index];
 }
 template<class T> __aicore__ inline void nt_dma_store(__gm__ T* base, int64_t index,T value) {
- LocalTensor<uint8_t> scratch(TPosition::VECCALC, 192*1024-128, 32);
- *((__ubuf__ T *)scratch.GetPhyAddr())=value;
- SetFlag<HardEvent::S_MTE3>(0); WaitFlag<HardEvent::S_MTE3>(0);
- GlobalTensor<uint8_t> gm; gm.SetGlobalBuffer((__gm__ uint8_t *)(base+index));
- DataCopyExtParams copy{1,(uint32_t)sizeof(T),0,0,0};
- DataCopyPad(gm,scratch,copy);
- SetFlag<HardEvent::MTE3_S>(0); WaitFlag<HardEvent::MTE3_S>(0);
+ base[index] = value;
 }
 
 template <class T> struct _nt_value_cast;

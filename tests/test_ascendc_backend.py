@@ -99,7 +99,11 @@ def test_ascendc_source_and_launch_contract():
     assert "GetSubBlockIdx()!=0" in source
     assert "launch_ascendc_baseline" in source
     assert "<<<1, nullptr," in source
-    assert "DataCopyPad" in source
+    # Scalar GM accesses are direct pointer reads/writes.  The previous
+    # per-element DataCopyPad + flag synchronization was ~19x slower on 910B.
+    assert "return base[index];" in source
+    assert "base[index] = value;" in source
+    assert "DataCopyPad" not in source
 
     artifact = lower(
         _loop_arrangement,
