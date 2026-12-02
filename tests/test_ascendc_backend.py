@@ -96,9 +96,12 @@ def test_ascendc_source_and_launch_contract():
     )
     source = artifact.primary_source
     assert "__aicore__" in source
-    assert "GetSubBlockIdx()!=0" in source
+    # All AIV sub-blocks cooperate on contiguous chunks of the flat domain.
+    assert "GetBlockIdx()" in source
+    assert "GetBlockNum()" in source
+    assert "nt_chunk" in source
     assert "launch_ascendc_baseline" in source
-    assert "<<<1, nullptr," in source
+    assert "<<<32, nullptr," in source
     # Scalar GM accesses are direct pointer reads/writes.  The previous
     # per-element DataCopyPad + flag synchronization was ~19x slower on 910B.
     assert "return base[index];" in source

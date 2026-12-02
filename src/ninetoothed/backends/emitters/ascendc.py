@@ -290,7 +290,18 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
             f"    __gm__ {self.type_name(context.tensors[name].dtype)}* {name} = (__gm__ {self.type_name(context.tensors[name].dtype)}*){pointer};"
             for name, pointer in gm.items()
         )
-        fallback = f"for (int64_t {self.index_name}=0; {self.index_name}<({total}); ++{self.index_name}) {{\n{common.indent_block(body, '    ')}\n}}"
+        # Follow the CANN champion-kernel pattern: each AIV sub-block owns one
+        # contiguous chunk of the flat task domain.  GetBlockIdx() enumerates
+        # sub-blocks and GetBlockNum() is their total, so chunking has no gaps
+        # or overlaps (a strided loop broke correctness on 910B).
+        fallback = (
+            f"const int64_t nt_block_total = (int64_t)GetBlockNum();\n"
+            f"const int64_t nt_chunk = (({total}) + nt_block_total - 1) / nt_block_total;\n"
+            f"const int64_t nt_begin = (int64_t)GetBlockIdx() * nt_chunk;\n"
+            f"const int64_t nt_end = nt_begin + nt_chunk < ({total}) ? nt_begin + nt_chunk : ({total});\n"
+            f"for (int64_t {self.index_name}=nt_begin; {self.index_name}<nt_end; ++{self.index_name}) {{\n"
+            f"{common.indent_block(body, '    ')}\n}}"
+        )
         selected = context.lowering_plans.get("scalar_tiles")
         task_body = fallback
 
@@ -339,7 +350,6 @@ extern "C" __global__ __aicore__ void {kernel_name}_kernel(
 #ifdef __DAV_C220_CUBE__
     return;
 #endif
-    if (GetBlockIdx()!=0 || GetSubBlockIdx()!=0) {{ return; }}
 {casts}
 {common.indent_block(task_body, "    ")}
 }}
@@ -347,7 +357,7 @@ extern "C" int launch_{kernel_name}(
 {_render_signature_params(host_parameters)}
 ) {{
 {decode}
-    {kernel_name}_kernel<<<1, nullptr, {stream}>>>({", ".join(arguments)});
+    {kernel_name}_kernel<<<32, nullptr, {stream}>>>({", ".join(arguments)});
     return 0;
 }}
 """
