@@ -11,7 +11,7 @@ import re
 from dataclasses import replace
 from typing import Any, Mapping
 
-from ninetoothed.backends.core import Artifact
+from ninetoothed.backends.core import Artifact, Target
 from ninetoothed.backends.emitters.analysis import ScalarCarryProjectionAnalysis
 from ninetoothed.backends.emitters.analysis import (
     atomic_output_tensors as _atomic_output_tensors,
@@ -73,6 +73,7 @@ from ninetoothed.backends.emitters.expressions import (
     valid_symbol as _valid_symbol,
 )
 from ninetoothed.compiler.effects import is_pointwise_expression
+from ninetoothed.errors import LoweringError
 from ninetoothed.compiler.passes import (
     Context,
     refresh_program_facts,
@@ -2431,6 +2432,12 @@ def _render_unchecked_scalar_expr(
     name = opcode.split(".", 1)[1]
 
     if opcode == "call.associative_scan":
+        if target.backend is not Target.TRITON:
+            raise LoweringError(
+                "associative_scan is currently implemented only by the Triton "
+                f"backend; backend {target.backend.value!r} cannot lower it."
+            )
+
         axis = int(op.attrs.get("axis", -1))
 
         return f"tl.associative_scan({args[0]}, axis={axis}, combine_fn=_nt_add)"
