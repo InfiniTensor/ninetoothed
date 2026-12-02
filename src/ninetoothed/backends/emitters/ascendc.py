@@ -345,8 +345,20 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
                 elif name not in named and name in tensor_infos:
                     scalar_params[name] = _normalize_dtype(tensor_infos[name].dtype)
 
-        if not inputs or len(inputs) + 1 > 4:
+        if len(inputs) + 1 > 4:
             # At most four TQue when double buffering on dav-2201 / 910B.
+            return None
+
+        stored = str(store.operands[0])
+        # A fill graph stores a literal (or a computed value) and reads nothing.
+        const_names = {
+            str(op.results[0].name)
+            for op in operations
+            if op.opcode == "arith.constant"
+        }
+        fill_only = not inputs and stored in const_names
+
+        if not inputs and not fill_only:
             return None
 
         dtype = _normalize_dtype(tensor_infos[target].dtype)
@@ -573,9 +585,18 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
 
         copy_only = not lines
 
-        if copy_only and len(inputs) != 1:
-            # A pure copy needs exactly one source to pass through.
-            return None
+        if copy_only:
+            # Only a direct pass-through of the single input is a copy; a fill
+            # or a computed value must take the compute path below.
+            if len(inputs) == 1 and stored == next(iter(inputs)):
+                pass
+            elif fill_only:
+                lines.append(
+                    f"AscendC::Duplicate(nt_out, {constants[stored]}, nt_n);"
+                )
+                copy_only = False
+            else:
+                return None
 
         def slot_decl(name, offset):
             if slot_kind[name] == "mask":
