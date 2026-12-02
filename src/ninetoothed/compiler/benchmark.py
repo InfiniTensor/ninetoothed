@@ -122,7 +122,11 @@ def _samples(measure, calls, min_total_ms):
 
 
 def _graph_benchmark(function, args, kwargs, runtime, min_total_ms):
-    factory = getattr(runtime, "Graph", None) or getattr(runtime, "CUDAGraph", None)
+    factory = (
+        getattr(runtime, "Graph", None)
+        or getattr(runtime, "CUDAGraph", None)
+        or getattr(runtime, "NPUGraph", None)
+    )
 
     if factory is None or not all(
         callable(getattr(runtime, name, None))
@@ -334,3 +338,21 @@ def _device_runtime(args, kwargs):
             cpu_runtime = runtime
 
     return cpu_runtime
+
+
+def _npu_graph_benchmark(function, args, kwargs, *, min_total_ms):
+    """Use torch.npu.NPUGraph when available so NPU timings exclude host gaps."""
+    try:
+        import torch
+    except ImportError:
+        raise NotImplementedError("PyTorch is unavailable")
+
+    runtime = getattr(torch, "npu", None)
+
+    if runtime is None:
+        raise NotImplementedError("torch.npu is unavailable")
+
+    return _graph_benchmark(function, args, kwargs, runtime, min_total_ms)
+
+
+register_device_benchmark("npu", _npu_graph_benchmark)

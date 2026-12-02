@@ -101,7 +101,7 @@ def test_ascendc_source_and_launch_contract():
     assert "GetBlockNum()" in source
     assert "nt_chunk" in source
     assert "launch_ascendc_baseline" in source
-    assert "<<<32, nullptr," in source
+    assert "<<<64, nullptr," in source
     # Scalar GM accesses are direct pointer reads/writes.  The previous
     # per-element DataCopyPad + flag synchronization was ~19x slower on 910B.
     assert "return base[index];" in source
@@ -149,6 +149,90 @@ def test_ascendc_source_and_launch_contract():
     assert artifact.metadata["ascendc_host_scalar_abi"]["version"] == "uint16-half-v1"
     assert "::memcpy" in artifact.primary_source
     assert "nt_trig_remainder" not in source
+
+
+def _mask_conjunction(x, out):
+    out = ntl.where((x > 0.0) & (x < 1.0), 1.0, 0.0)  # noqa: F841
+
+
+def test_ascendc_flat_elementwise_vector_lowering():
+    """Flat loop-free graphs lower to a double-buffered AscendC vector pipeline."""
+    source = lower(
+        _arrangement,
+        _increment,
+        (
+            nt.Tensor(shape=(257,), dtype=nt.float32),
+            nt.Tensor(shape=(257,), dtype=nt.float32),
+        ),
+        backend="ascendc",
+        kernel_name="ascendc_vector_add",
+    ).primary_source
+    # CopyIn / Compute / CopyOut over contiguous tiles, not per-element GM access.
+    assert "AscendC::GlobalTensor<float>" in source
+    assert "AscendC::DataCopy(" in source
+    assert "AscendC::Adds(" in source
+    assert "AscendC::TQue<AscendC::TPosition::VECIN, 1>" in source
+    assert "AscendC::TQue<AscendC::TPosition::VECOUT, 1>" in source
+    # Double buffering is enabled through InitBuffer's count, not the depth.
+    assert ", 2, 4096 * sizeof(float)" in source
+    # The champion FP32 Add tile is 4096 elements.
+    assert "nt_chunk % 4096 == 0" in source
+    # Scalar GM access remains available as the tail/unsupported fallback.
+    assert "return base[index];" in source
+
+    source = lower(
+        _arrangement,
+        _absolute,
+        (
+            nt.Tensor(shape=(257,), dtype=nt.float32),
+            nt.Tensor(shape=(257,), dtype=nt.float32),
+        ),
+        backend="ascendc",
+        kernel_name="ascendc_vector_abs",
+    ).primary_source
+    assert "AscendC::Abs(nt_out, nt_l_x, nt_n);" in source
+
+    # Compare/Select use mode-2 bit masks (select src0 where the mask bit is 1).
+    source = lower(
+        _arrangement,
+        _compare,
+        (
+            nt.Tensor(shape=(257,), dtype=nt.float32),
+            nt.Tensor(shape=(257,), dtype=nt.float32),
+        ),
+        backend="ascendc",
+        kernel_name="ascendc_vector_where",
+    ).primary_source
+    assert "AscendC::Compares(" in source
+    assert "CMPMODE::GT" in source
+    assert "AscendC::SELMODE::VSEL_TENSOR_TENSOR_MODE" in source
+
+    # Mask buffers are uint8 bit vectors, so bitwise ops count bytes not elements.
+    source = lower(
+        _arrangement,
+        _mask_conjunction,
+        (
+            nt.Tensor(shape=(257,), dtype=nt.float32),
+            nt.Tensor(shape=(257,), dtype=nt.float32),
+        ),
+        backend="ascendc",
+        kernel_name="ascendc_vector_mask_and",
+    ).primary_source
+    assert "AscendC::And(" in source
+    assert "nt_n / 8" in source
+
+    # Reductions keep the scalar/tiled route; only flat elementwise graphs vectorize.
+    source = lower(
+        _row_arrangement,
+        _entropy,
+        (
+            nt.Tensor(shape=(8, 32), dtype=nt.float32),
+            nt.Tensor(shape=(8,), dtype=nt.float32),
+        ),
+        backend="ascendc",
+        kernel_name="ascendc_reduce",
+    ).primary_source
+    assert "nt_arena" not in source
 
 
 def test_ascendc_jit_aot_reload_and_numerics(tmp_path):

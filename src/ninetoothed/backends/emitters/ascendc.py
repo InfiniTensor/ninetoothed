@@ -22,6 +22,61 @@ from ninetoothed.ir import Kernel, ssa
 _normalize_dtype = common.normalize_dtype
 
 
+# AscendC vector primitives for the flat elementwise lowering.  Counter-mode
+# overloads (dst, src..., count) are used throughout so each call maps to one
+# vector instruction sequence over a UB tile.  Signatures verified against the
+# CANN 9.0 `kernel_operator.h` headers on the 910B target.
+_VECTOR_BINARY = {
+    "arith.add": "Add",
+    "arith.sub": "Sub",
+    "arith.mul": "Mul",
+    "arith.div": "Div",
+    "arith.truediv": "Div",
+    "arith.maximum": "Max",
+    "arith.minimum": "Min",
+    "arith.bitwise_and": "And",
+    "arith.bitwise_or": "Or",
+    "arith.bitwise_xor": "Xor",
+}
+_VECTOR_UNARY = {
+    "math.sqrt": "Sqrt",
+    "math.exp": "Exp",
+    "math.log": "Ln",
+    "math.sin": "Sin",
+    "math.cos": "Cos",
+    "math.tanh": "Tanh",
+    "math.abs": "Abs",
+    "math.fabs": "Abs",
+    "math.floor": "Floor",
+    "math.ceil": "Ceil",
+    "math.rsqrt": "Rsqrt",
+    "math.reciprocal": "Reciprocal",
+    "math.neg": "Neg",
+    "arith.neg": "Neg",
+}
+# Scalar-right variants avoid materialising a constant tile.  Constant-left
+# operands are swapped for the commutative ops and duplicated otherwise.
+_VECTOR_SCALAR = {
+    "arith.add": "Adds",
+    "arith.mul": "Muls",
+    "arith.maximum": "Maxs",
+    "arith.minimum": "Mins",
+}
+_VECTOR_COMMUTATIVE = {"arith.add", "arith.mul", "arith.maximum", "arith.minimum",
+                       "arith.bitwise_and", "arith.bitwise_or", "arith.bitwise_xor"}
+
+# Compare produces a bit mask; Select consumes it.  Mode 2 selects src0 when
+# the corresponding mask bit is 1 and src1 otherwise (CANN 9 mode-2 semantics).
+_VECTOR_CMP = {
+    "cmp.lt": "CMPMODE::LT",
+    "cmp.gt": "CMPMODE::GT",
+    "cmp.eq": "CMPMODE::EQ",
+    "cmp.le": "CMPMODE::LE",
+    "cmp.ge": "CMPMODE::GE",
+    "cmp.ne": "CMPMODE::NE",
+}
+
+
 @dataclass(frozen=True, kw_only=True)
 class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
     backend: Target = Target.ASCENDC
@@ -232,6 +287,362 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
 
         return context
 
+    @staticmethod
+    def _vector_flat_plan(context, gm, total):
+        """Vectorize a flat, single-store elementwise SSA graph.
+
+        Generic counterpart of the original binary-only plan.  Loop-free graphs whose
+        operations map to AscendC vector primitives are lowered as one
+        CopyIn / Compute / CopyOut pipeline over contiguous tiles.  Compare and
+        Select use mode-2 bit masks; liveness based slot reuse bounds the UB
+        footprint even for large polynomial approximations.  Returns None for
+        graphs this plan cannot handle; the scalar fallback then applies.
+        """
+        program = context.kernel.ssa
+
+        if program is None or len(program.blocks) != 1:
+            return None
+
+        operations = program.blocks[0].operations
+        stores = [op for op in operations if op.opcode == "mem.store"]
+
+        if len(stores) != 1 or operations[-1] is not stores[0]:
+            return None
+
+        store = stores[0]
+        target = str(store.operands[1])
+
+        if target != store.attrs.get("target") or target not in gm:
+            return None
+
+        tensor_infos = dict(context.tensors)
+        named = {str(value.name) for op in operations for value in op.results}
+
+        for op in operations[:-1]:
+            if op.opcode in {"arith.constant", "mem.data_ptr"}:
+                continue
+            if op.opcode not in _VECTOR_BINARY and op.opcode not in _VECTOR_UNARY \
+                    and op.opcode not in _VECTOR_CMP and op.opcode != "select.where":
+                return None
+            if op.regions:
+                return None
+
+        inputs = {}
+        scalar_params = {}
+
+        for op in operations[:-1]:
+            for ref in op.operands:
+                name = str(ref)
+                if name in gm:
+                    inputs[name] = _normalize_dtype(
+                        tensor_infos[name].dtype if name in tensor_infos else None
+                    )
+                elif name not in named and name in tensor_infos:
+                    scalar_params[name] = _normalize_dtype(tensor_infos[name].dtype)
+
+        if not inputs or len(inputs) + 1 > 4:
+            # At most four TQue when double buffering on dav-2201 / 910B.
+            return None
+
+        dtype = _normalize_dtype(tensor_infos[target].dtype)
+
+        if dtype not in {"float16", "float32"}:
+            return None
+
+        if any(value != dtype for value in (*inputs.values(), *scalar_params.values())):
+            return None
+
+        type_name = _ascendc_type(dtype)
+        tile = 1024
+        value_bytes = tile * 4
+        mask_bytes = tile // 8
+        uses = {}
+
+        for index, op in enumerate(operations[:-1]):
+            for ref in op.operands:
+                uses.setdefault(str(ref), []).append(index)
+
+        last_use = {name: max(indices) for name, indices in uses.items()}
+        constants = {}
+        const_slots = {}
+        slot_of = {}
+        slot_kind = {}
+        slot_owner = {}
+        free_slots = {"value": [], "mask": []}
+        next_offset = 0
+
+        def alloc_slot(kind):
+            nonlocal next_offset
+            free = free_slots[kind]
+            if free:
+                return free.pop(0)
+            offset = next_offset
+            next_offset += value_bytes if kind == "value" else mask_bytes
+            return offset
+
+        def literal_text(value):
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                return None
+            if not math.isfinite(number):
+                return None
+            return f"({type_name})({number!r}f)"
+
+        for op in operations[:-1]:
+            if op.opcode == "arith.constant":
+                text = literal_text(op.attrs.get("value"))
+                if text is None:
+                    return None
+                name = str(op.results[0].name)
+                constants[name] = text
+                const_slots[name] = alloc_slot("value")
+                slot_of[name] = const_slots[name]
+                slot_kind[name] = "value"
+                slot_owner[const_slots[name]] = name
+
+        for name in scalar_params:
+            const_slots[name] = alloc_slot("value")
+            slot_of[name] = const_slots[name]
+            slot_kind[name] = "value"
+            slot_owner[const_slots[name]] = name
+
+        # Assign one scratch slot per computed value, recycling a slot of the
+        # same kind once its producer's last consumer has executed.
+        for index, op in enumerate(operations[:-1]):
+            if op.opcode == "arith.constant":
+                continue
+            result = str(op.results[0].name)
+
+            if op.opcode in _VECTOR_CMP:
+                kind = "mask"
+            elif op.opcode == "select.where":
+                kind = "value"
+            else:
+                known = [
+                    slot_kind[str(ref)]
+                    for ref in op.operands
+                    if str(ref) in slot_kind
+                ]
+                kind = "mask" if known and all(k == "mask" for k in known) else "value"
+            slot_of[result] = alloc_slot(kind)
+            slot_kind[result] = kind
+            slot_owner[slot_of[result]] = result
+            expired = [
+                (slot_of[name], slot_kind[name])
+                for name, expiry in last_use.items()
+                if name in slot_of and expiry < index
+                and slot_owner.get(slot_of[name]) == name
+                and slot_of[name] not in const_slots.values()
+            ]
+            for slot_id, slot_type in sorted(set(expired)):
+                if slot_id not in free_slots[slot_type]:
+                    free_slots[slot_type].append(slot_id)
+                slot_owner.pop(slot_id, None)
+
+        # The champion FP32 Add kernel uses a 4096-element tile to amortise
+        # DMA startup.  Scale every slot offset up to the largest tile that
+        # still fits the 192 KB UB (176 KB reserved for scratch).
+        scale = min(4, (176 * 1024) // max(1, next_offset))
+
+        if scale < 1:
+            return None
+        scale = 1 << (scale.bit_length() - 1)
+
+        if scale > 1:
+            slot_of = {name: offset * scale for name, offset in slot_of.items()}
+            const_slots = {name: offset * scale for name, offset in const_slots.items()}
+            slot_owner = {offset * scale: owner for offset, owner in slot_owner.items()}
+            next_offset *= scale
+
+        tile = 1024 * scale
+        arena_bytes = max(1, next_offset)
+
+        def operand(name, index):
+            if name in inputs or name in gm:
+                return f"nt_l_{name}"
+            if name in slot_of:
+                prefix = "nt_m" if slot_kind[name] == "mask" else "nt_s"
+                return f"{prefix}{slot_of[name]}"
+            return None
+
+        final_value = str(store.operands[0])
+        lines = []
+
+        for index, op in enumerate(operations[:-1]):
+            if op.opcode == "arith.constant":
+                continue
+            result = str(op.results[0].name)
+            prefix = "nt_m" if slot_kind[result] == "mask" else "nt_s"
+            dst = "nt_out" if result == final_value else f"{prefix}{slot_of[result]}"
+            refs = [str(ref) for ref in op.operands]
+
+            if op.opcode in _VECTOR_CMP:
+                mode = _VECTOR_CMP[op.opcode]
+                lhs, rhs = refs
+                a = operand(lhs, index)
+                b = operand(rhs, index)
+
+                if a is None:
+                    return None
+                if rhs in constants or rhs in scalar_params:
+                    text = constants.get(rhs, f"({type_name})({rhs})")
+                    lines.append(
+                        f"AscendC::Compares({dst}, {a}, {text}, {mode}, nt_n);"
+                    )
+                elif lhs in constants or lhs in scalar_params:
+                    text = constants.get(lhs, f"({type_name})({lhs})")
+                    lines.append(
+                        f"AscendC::Compares({dst}, {b}, {text}, {mode}, nt_n);"
+                    )
+                elif b is not None:
+                    lines.append(f"AscendC::Compare({dst}, {a}, {b}, {mode}, nt_n);")
+                else:
+                    return None
+                continue
+
+            if op.opcode == "select.where":
+                cond, yes, no = refs
+                mask = operand(cond, index)
+                lhs, rhs = operand(yes, index), operand(no, index)
+
+                if mask is None or lhs is None or rhs is None:
+                    return None
+                lines.append(
+                    f"AscendC::Select({dst}, {mask}, {lhs}, {rhs}, "
+                    f"AscendC::SELMODE::VSEL_TENSOR_TENSOR_MODE, nt_n);"
+                )
+                continue
+
+            if len(refs) == 1:
+                src = operand(refs[0], index)
+
+                if src is None:
+                    return None
+                if op.opcode in {"arith.neg", "math.neg"}:
+                    lines.append(
+                        f"AscendC::Muls({dst}, {src}, ({type_name})(-1), nt_n);"
+                    )
+                    continue
+                fn = _VECTOR_UNARY.get(op.opcode)
+
+                if fn is None:
+                    return None
+                lines.append(f"AscendC::{fn}({dst}, {src}, nt_n);")
+                continue
+
+            if len(refs) != 2:
+                return None
+
+            fn = _VECTOR_BINARY.get(op.opcode)
+
+            if fn is None:
+                return None
+            lhs, rhs = refs
+            scalar_name = _VECTOR_SCALAR.get(op.opcode)
+            src = None
+            text = None
+
+            if rhs in constants:
+                src, text = lhs, constants[rhs]
+            elif lhs in constants and op.opcode in _VECTOR_COMMUTATIVE:
+                src, text = rhs, constants[lhs]
+
+            if src is not None and scalar_name is not None:
+                vector_src = operand(src, index)
+
+                if vector_src is None:
+                    return None
+                lines.append(
+                    f"AscendC::{scalar_name}({dst}, {vector_src}, {text}, nt_n);"
+                )
+                continue
+
+            a, b = operand(lhs, index), operand(rhs, index)
+
+            if a is None or b is None:
+                return None
+            count = "nt_n / 8" if slot_kind.get(result) == "mask" else "nt_n"
+            lines.append(f"AscendC::{fn}({dst}, {a}, {b}, {count});")
+
+        if not lines:
+            return None
+
+        def slot_decl(name, offset):
+            if slot_kind[name] == "mask":
+                return f"    auto nt_m{offset} = nt_arena_mask[{offset}];"
+            return f"    auto nt_s{offset} = nt_arena_value[{offset // 4}];"
+
+        decls = sorted(
+            {slot_decl(name, offset) for name, offset in slot_of.items()}
+        )
+        slot_decls = "\n".join(decls)
+        const_init = "\n".join(
+            f"    AscendC::Duplicate(nt_s{offset}, {constants.get(name, f'({type_name})({name})')}, {tile});"
+            for name, offset in const_slots.items()
+        )
+        input_decls = "\n".join(
+            f"    AscendC::TQue<AscendC::TPosition::VECIN, 1> nt_qe_{name};" for name in inputs
+        )
+        global_decls = "\n".join(
+            f"    AscendC::GlobalTensor<{type_name}> nt_gi_{name};"
+            f"    nt_gi_{name}.SetGlobalBuffer((__gm__ {type_name}*)({gm[name]}) + nt_begin, nt_chunk);"
+            for name in inputs
+        )
+        output_decl = (
+            f"    AscendC::GlobalTensor<{type_name}> nt_go;\n"
+            f"    nt_go.SetGlobalBuffer((__gm__ {type_name}*)({gm[target]}) + nt_begin, nt_chunk);"
+        )
+        input_init = "\n".join(
+            f"    pipe.InitBuffer(nt_qe_{name}, 2, {tile} * sizeof({type_name}));"
+            for name in inputs
+        )
+        input_copy = "\n".join(
+            f"        auto nt_l_{name} = nt_qe_{name}.AllocTensor<{type_name}>();\n"
+            f"        AscendC::DataCopy(nt_l_{name}, nt_gi_{name}[nt_base - nt_begin], nt_n);\n"
+            f"        nt_qe_{name}.EnQue(nt_l_{name});\n"
+            f"        nt_l_{name} = nt_qe_{name}.DeQue<{type_name}>();"
+            for name in inputs
+        )
+        input_free = "\n".join(
+            f"        nt_qe_{name}.FreeTensor(nt_l_{name});" for name in inputs
+        )
+        math_body = "\n".join(f"        {line}" for line in lines)
+
+        return f"""const int64_t nt_block_total = (int64_t)GetBlockNum();
+const int64_t nt_chunk = (({total}) + nt_block_total - 1) / nt_block_total;
+const int64_t nt_begin = (int64_t)GetBlockIdx() * nt_chunk;
+const int64_t nt_end = nt_begin + nt_chunk < ({total}) ? nt_begin + nt_chunk : ({total});
+if (nt_chunk % {tile} == 0 && (({total}) % {tile} == 0 || nt_end == ({total}))) {{
+    AscendC::TPipe pipe;
+{input_decls}
+    AscendC::TQue<AscendC::TPosition::VECOUT, 1> nt_qe_out;
+{input_init}
+    pipe.InitBuffer(nt_qe_out, 2, {tile} * sizeof({type_name}));
+{global_decls}
+{output_decl}
+    AscendC::TBuf<AscendC::TPosition::VECCALC> nt_arena;
+    pipe.InitBuffer(nt_arena, {arena_bytes});
+    auto nt_arena_value = nt_arena.Get<{type_name}>();
+    auto nt_arena_mask = nt_arena.Get<uint8_t>();
+{slot_decls}
+{const_init}
+    for (int64_t nt_base = nt_begin; nt_base < nt_end; nt_base += {tile}) {{
+        int64_t nt_n = nt_base + {tile} < nt_end ? {tile} : nt_end - nt_base;
+        if (nt_n != {tile}) {{ break; }}
+{input_copy}
+        auto nt_out = nt_qe_out.AllocTensor<{type_name}>();
+{math_body}
+        nt_qe_out.EnQue<{type_name}>(nt_out);
+        nt_out = nt_qe_out.DeQue<{type_name}>();
+        AscendC::DataCopy(nt_go[nt_base - nt_begin], nt_out, nt_n);
+        nt_qe_out.FreeTensor(nt_out);
+{input_free}
+    }}
+}} else {{
+SCALAR_BODY_PLACEHOLDER
+}}"""
+
     def render_module(self, context: ModuleRenderContext) -> str:
         body = c_integer_expr(context.body)
         total = c_integer_expr(context.total)
@@ -304,6 +715,10 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
         )
         selected = context.lowering_plans.get("scalar_tiles")
         task_body = fallback
+        vector_body = self._vector_flat_plan(context, gm, total)
+
+        if vector_body is not None:
+            task_body = vector_body.replace("SCALAR_BODY_PLACEHOLDER", fallback)
 
         if selected is not None:
             plan, guard, arena = selected
@@ -357,7 +772,7 @@ extern "C" int launch_{kernel_name}(
 {_render_signature_params(host_parameters)}
 ) {{
 {decode}
-    {kernel_name}_kernel<<<32, nullptr, {stream}>>>({", ".join(arguments)});
+    {kernel_name}_kernel<<<64, nullptr, {stream}>>>({", ".join(arguments)});
     return 0;
 }}
 """

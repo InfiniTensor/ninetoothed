@@ -226,6 +226,12 @@ def _materialize_lazy(compilation, *, output_dir=None, mode="jit") -> Handle:
         cache_key=cache_key,
     )
     specializations: dict[tuple[tuple[str, str], ...], Handle] = {}
+    # A specialization depends only on static tensor metadata and literal
+    # scalar values, not on tensor identity.  Caching the resolved handle by
+    # that signature avoids re-running the expensive `_public_values` + dtype
+    # + specialization-key computation on every launch (this dominated NPU
+    # host latency, where CUDA-graph replay is unavailable).
+    specialization_by_signature: dict[tuple, Handle] = {}
     handle = None
 
     def update_handle(source_handle) -> None:
@@ -242,48 +248,71 @@ def _materialize_lazy(compilation, *, output_dir=None, mode="jit") -> Handle:
     def launch(*args, **kwargs):
         nonlocal handle
 
-        public = _public_values(
-            compilation.launch_abi,
-            args,
-            kwargs,
-            specs=compilation.kernel.tensors,
-            device_types=runtime_device_types(compilation),
-        )
-        dtypes = _runtime_dtypes(compilation, public)
-        specialization_values = _runtime_specialization_values(compilation, public)
-        key = (
-            *(f"dtype:{name}={value}" for name, value in sorted(dtypes.items())),
-            *(
-                f"symbol:{name}={value!r}"
-                for name, value in sorted(specialization_values.items())
-            ),
+        # A specialization depends only on static tensor metadata and literal
+        # scalar values, not on tensor identity.  Cache the resolved handle by
+        # that signature so repeated launches skip the expensive
+        # `_public_values` + dtype + specialization-key work on every call.
+        # The signature is best-effort: unusual callables fall back to the
+        # uncached path rather than changing launch behaviour.
+        try:
+            signature = _runtime_static_identity(args, kwargs)
+        except Exception:
+            signature = None
+        specialized = (
+            specialization_by_signature.get(signature)
+            if signature is not None
+            else None
         )
 
-        if key not in specializations:
-            from ninetoothed.compiler import compile_kernel
-
-            request = replace(
-                compilation.request,
-                tensor_dtypes=dict(compilation.request.tensor_dtypes or {}) | dtypes,
-                specialization_values=dict(
-                    compilation.request.specialization_values or {}
-                )
-                | specialization_values,
+        if specialized is None:
+            public = _public_values(
+                compilation.launch_abi,
+                args,
+                kwargs,
+                specs=compilation.kernel.tensors,
+                device_types=runtime_device_types(compilation),
             )
-            specialized = compile_kernel(request)
-
-            if _requires_runtime_specialization(specialized):
-                raise TypeError(
-                    "Runtime specialization left unresolved types or layout parameters."
-                )
-
-            specializations[key] = materialize(
-                specialized, output_dir=output_dir, mode=mode
+            dtypes = _runtime_dtypes(compilation, public)
+            specialization_values = _runtime_specialization_values(compilation, public)
+            key = (
+                *(f"dtype:{name}={value}" for name, value in sorted(dtypes.items())),
+                *(
+                    f"symbol:{name}={value!r}"
+                    for name, value in sorted(specialization_values.items())
+                ),
             )
 
-        specialized = specializations[key]
+            if key not in specializations:
+                from ninetoothed.compiler import compile_kernel
 
-        update_handle(specialized)
+                request = replace(
+                    compilation.request,
+                    tensor_dtypes=dict(compilation.request.tensor_dtypes or {}) | dtypes,
+                    specialization_values=dict(
+                        compilation.request.specialization_values or {}
+                    )
+                    | specialization_values,
+                )
+                specialized = compile_kernel(request)
+
+                if _requires_runtime_specialization(specialized):
+                    raise TypeError(
+                        "Runtime specialization left unresolved types or layout parameters."
+                    )
+
+                specializations[key] = materialize(
+                    specialized, output_dir=output_dir, mode=mode
+                )
+
+            specialized = specializations[key]
+
+            if signature is not None:
+                if len(specialization_by_signature) >= 64:
+                    specialization_by_signature.pop(
+                        next(iter(specialization_by_signature))
+                    )
+                specialization_by_signature[signature] = specialized
+            update_handle(specialized)
 
         return specialized(
             *args,
@@ -965,10 +994,16 @@ def _runtime_static_identity(args, kwargs):
     def describe(value):
         if getattr(value, "shape", None) is not None and hasattr(value, "dtype"):
             stride = getattr(value, "stride", None)
+
+            try:
+                strides = tuple(stride()) if callable(stride) else None
+            except TypeError:
+                # Some tensor-like stand-ins expose `stride(dim)`.
+                strides = None
             return (
                 type(value),
                 tuple(value.shape),
-                tuple(stride()) if callable(stride) else None,
+                strides,
                 value.dtype,
                 getattr(value, "device", None),
             )
