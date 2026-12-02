@@ -330,9 +330,14 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
         inputs = {}
         scalar_params = {}
 
-        for op in operations[:-1]:
+        # The stored value is an operand of the store itself, so a pure copy
+        # graph (no compute op at all) still contributes its input here.
+        for op in operations:
             for ref in op.operands:
                 name = str(ref)
+
+                if name == target:
+                    continue
                 if name in gm:
                     inputs[name] = _normalize_dtype(
                         tensor_infos[name].dtype if name in tensor_infos else None
@@ -456,7 +461,8 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
             next_offset *= scale
 
         tile = 1024 * scale
-        arena_bytes = max(1, next_offset)
+        # Always keep at least one value tile so Get<T>() is well formed.
+        arena_bytes = max(tile * 4, next_offset)
 
         def operand(name, index):
             if name in inputs or name in gm:
@@ -565,7 +571,10 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
             count = "nt_n / 8" if slot_kind.get(result) == "mask" else "nt_n"
             lines.append(f"AscendC::{fn}({dst}, {a}, {b}, {count});")
 
-        if not lines:
+        copy_only = not lines
+
+        if copy_only and len(inputs) != 1:
+            # A pure copy needs exactly one source to pass through.
             return None
 
         def slot_decl(name, offset):
@@ -609,6 +618,26 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
         )
         math_body = "\n".join(f"        {line}" for line in lines)
 
+        if copy_only:
+            only_input = next(iter(inputs))
+            out_decls = ""
+            out_init = ""
+            out_alloc = ""
+            out_copy = (
+                f"        AscendC::DataCopy(nt_go[nt_base - nt_begin], "
+                f"nt_l_{only_input}, nt_n);"
+            )
+        else:
+            out_decls = "    AscendC::TQue<AscendC::TPosition::VECOUT, 1> nt_qe_out;"
+            out_init = f"    pipe.InitBuffer(nt_qe_out, 2, {tile} * sizeof({type_name}));"
+            out_alloc = f"        auto nt_out = nt_qe_out.AllocTensor<{type_name}>();"
+            out_copy = (
+                f"        nt_qe_out.EnQue<{type_name}>(nt_out);\n"
+                f"        nt_out = nt_qe_out.DeQue<{type_name}>();\n"
+                f"        AscendC::DataCopy(nt_go[nt_base - nt_begin], nt_out, nt_n);\n"
+                f"        nt_qe_out.FreeTensor(nt_out);"
+            )
+
         return f"""const int64_t nt_block_total = (int64_t)GetBlockNum();
 const int64_t nt_chunk = (({total}) + nt_block_total - 1) / nt_block_total;
 const int64_t nt_begin = (int64_t)GetBlockIdx() * nt_chunk;
@@ -616,9 +645,9 @@ const int64_t nt_end = nt_begin + nt_chunk < ({total}) ? nt_begin + nt_chunk : (
 if (nt_chunk % {tile} == 0 && (({total}) % {tile} == 0 || nt_end == ({total}))) {{
     AscendC::TPipe pipe;
 {input_decls}
-    AscendC::TQue<AscendC::TPosition::VECOUT, 1> nt_qe_out;
+{out_decls}
 {input_init}
-    pipe.InitBuffer(nt_qe_out, 2, {tile} * sizeof({type_name}));
+{out_init}
 {global_decls}
 {output_decl}
     AscendC::TBuf<AscendC::TPosition::VECCALC> nt_arena;
@@ -631,12 +660,9 @@ if (nt_chunk % {tile} == 0 && (({total}) % {tile} == 0 || nt_end == ({total}))) 
         int64_t nt_n = nt_base + {tile} < nt_end ? {tile} : nt_end - nt_base;
         if (nt_n != {tile}) {{ break; }}
 {input_copy}
-        auto nt_out = nt_qe_out.AllocTensor<{type_name}>();
+{out_alloc}
 {math_body}
-        nt_qe_out.EnQue<{type_name}>(nt_out);
-        nt_out = nt_qe_out.DeQue<{type_name}>();
-        AscendC::DataCopy(nt_go[nt_base - nt_begin], nt_out, nt_n);
-        nt_qe_out.FreeTensor(nt_out);
+{out_copy}
 {input_free}
     }}
 }} else {{
