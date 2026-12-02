@@ -3420,6 +3420,34 @@ def _emit_scf_for(local: str, op: ssa.Operation, ctx: _EmitContext) -> str | Non
         else:
             vector_bindings.discard(block_arg)
 
+    # LICM places invariant expressions before this loop in the SSA program.
+    # The emitter is demand-driven, so a value first used inside the body would
+    # otherwise be materialized again inside the loop. Pre-emit values that the
+    # loop-invariant-motion pass marked as hoisted into this context so their
+    # local declarations stay outside the loop header.
+    hoisted = set(
+        ctx.program.metadata.get("loop_invariant_motion", {}).get("values", ())
+    )
+
+    if hoisted:
+        loop_results = {result.name for result in op.results}
+
+        for name in hoisted:
+            producer = ctx.operations.get(name)
+
+            if producer is None or name in ctx.memo:
+                continue
+
+            if name in loop_results or any(
+                result.name == name
+                for region in op.regions
+                for inner in region.operations
+                for result in inner.results
+            ):
+                continue
+
+            _emit_value(name, ctx)
+
     ctx.lines.append(ctx.target.loop_header(loop_var, lower, upper, step))
     body_lines: list[str] = []
     body = ctx.child(
