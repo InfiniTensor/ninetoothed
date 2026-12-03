@@ -51,6 +51,24 @@ def _compare_scalar_left(x, out):
     out = ntl.where(0.5 < x, x, 0.0)  # noqa: F841
 
 
+def _ub_budget_arrangement(x, target, out):
+    return tuple(t.tile((256,)) for t in (x, target, out))
+
+
+def _ub_budget(x, target, out):
+    xc = ntl.minimum(ntl.maximum(x, 1.0e-7), 1.0 - 1.0e-7)
+    out = 0.0 - (target * ntl.log(xc) + (1.0 - target) * ntl.log(1.0 - xc))  # noqa: F841
+
+
+def _softmax_row_arrangement(x, out):
+    return x.tile((1, -1)), out.tile((1, -1))
+
+
+def _softmax_row(x, out):
+    y = ntl.exp(x - ntl.max(x, axis=1)[:, None])
+    out = y / ntl.sum(y, axis=1)[:, None]  # noqa: F841
+
+
 def _absolute(x, out):
     out = ntl.abs(x)  # noqa: F841
 
@@ -119,6 +137,8 @@ def test_ascendc_source_and_launch_contract():
         backend="ascendc",
     )
     assert "nt_tile_arena" in artifact.primary_source
+    assert "nt_scalar_task=nt_task_begin" in artifact.primary_source
+    assert "nt_task_chunk" in artifact.primary_source
     artifact = lower(
         _arrangement,
         _conditional,
@@ -250,6 +270,29 @@ def test_ascendc_flat_elementwise_vector_lowering():
     assert "nt_arena" not in source
 
 
+def test_ascendc_vector_ub_budget_includes_queues():
+    import re
+
+    source = lower(
+        _ub_budget_arrangement, _ub_budget,
+        tuple(nt.Tensor(shape=(1048576,), dtype=nt.float32) for _ in range(3)),
+        backend="ascendc",
+    ).primary_source
+    arena = int(re.search(r"pipe.InitBuffer\(nt_arena, (\d+)\)", source).group(1))
+    queues = re.findall(r"pipe.InitBuffer\(nt_qe_\w+, 2, (\d+) \* sizeof\(float\)\)", source)
+    assert len(queues) == 3
+    assert arena + sum(2 * int(tile) * 4 for tile in queues) <= 176 * 1024
+
+
+def test_ascendc_scalar_tiles_identify_complete_rows():
+    source = lower(
+        _softmax_row_arrangement, _softmax_row,
+        tuple(nt.Tensor(shape=(32768, 32), dtype=nt.float32) for _ in range(2)),
+        backend="ascendc",
+    ).primary_source
+    assert "const bool nt_task_parallel = (((uintptr_t)out % 32ULL) == 0)" in source
+
+
 def test_ascendc_vector_tail_and_scalar_left_on_npu():
     import torch
 
@@ -302,6 +345,62 @@ def test_ascendc_vector_strided_input_on_npu():
     kernel(x, out)
     torch.npu.synchronize()
     torch.testing.assert_close(out, x + 1, rtol=0, atol=0)
+
+
+def test_ascendc_vector_ub_budget_on_npu():
+    import torch
+
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("NPU device required")
+    kernel = nt.make(
+        _ub_budget_arrangement, _ub_budget,
+        (nt.Tensor(1, dtype=nt.float32),) * 3,
+        backend="ascendc", max_num_configs=1,
+    )
+    x = torch.rand(1048576, device="npu") * 0.8 + 0.1
+    target = torch.rand_like(x)
+    out = torch.empty_like(x)
+    kernel(x, target, out)
+    torch.npu.synchronize()
+    torch.testing.assert_close(
+        out, torch.nn.functional.binary_cross_entropy(x, target, reduction="none"),
+        rtol=1e-3, atol=1e-3,
+    )
+
+
+def test_ascendc_scalar_tiles_parallel_rows_on_npu():
+    import torch
+
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("NPU device required")
+    kernel = nt.make(
+        _row_arrangement, _entropy,
+        (nt.Tensor(2, dtype=nt.float32), nt.Tensor(1, dtype=nt.float32)),
+        backend="ascendc", max_num_configs=1,
+    )
+    for rows, width in ((1, 32), (127, 32), (259, 32), (259, 29)):
+        x = torch.randn((rows, width), device="npu")
+        out = torch.full((rows,), -1.0, device="npu")
+        kernel(x, out)
+        torch.npu.synchronize()
+        p = x.softmax(dim=1)
+        torch.testing.assert_close(out, -(p * (p + 1e-8).log()).sum(dim=1), rtol=1e-3, atol=1e-3)
+    # Static tile shapes activate the materialized scalar-tile plan.
+    for rows in (127, 259):
+        x = torch.randn((rows, 32), device="npu")
+        out = torch.full((rows,), -1.0, device="npu")
+        static_kernel = nt.make(
+            _row_arrangement, _entropy,
+            (nt.Tensor(shape=(rows, 32), dtype=nt.float32),
+             nt.Tensor(shape=(rows,), dtype=nt.float32)),
+            backend="ascendc", max_num_configs=1,
+        )
+        static_kernel(x, out)
+        torch.npu.synchronize()
+        p = x.softmax(dim=1)
+        torch.testing.assert_close(out, -(p * (p + 1e-8).log()).sum(dim=1), rtol=1e-3, atol=1e-3)
 
 
 def test_ascendc_jit_aot_reload_and_numerics(tmp_path):

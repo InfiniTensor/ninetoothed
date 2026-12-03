@@ -281,9 +281,9 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
                 }
 
         context.scheduled_metadata["ascendc_execution"] = {
-            "physical_blocks": 1,
-            "scalar_executor": "block-zero/subblock-zero",
-            "parallel_scalar_stores": False,
+            "physical_blocks": 64,
+            "scalar_executor": "block-striped",
+            "parallel_scalar_stores": True,
         }
 
         return context
@@ -475,10 +475,15 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
                     free_slots[slot_type].append(slot_id)
                 slot_owner.pop(slot_id, None)
 
-        # The champion FP32 Add kernel uses a 4096-element tile to amortise
-        # DMA startup.  Scale every slot offset up to the largest tile that
-        # still fits the 192 KB UB (176 KB reserved for scratch).
-        scale = min(4, (176 * 1024) // max(1, next_offset))
+        # Account for the entire UB allocation, including two buffers for
+        # every input and output queue, before selecting the tile.  Reserving
+        # 16 KiB leaves space for runtime bookkeeping on a 192 KiB 910B UB.
+        # The output queue is included even for copy-only graphs, which is a
+        # conservative bound because those graphs do not allocate one.
+        element_bytes = 2 if dtype == "float16" else 4
+        arena_per_unit = max(1024 * 4, next_offset)
+        queues_per_unit = 2 * (len(inputs) + 1) * 1024 * element_bytes
+        scale = min(4, (176 * 1024) // (arena_per_unit + queues_per_unit))
 
         if scale < 1:
             return None
@@ -786,6 +791,26 @@ SCALAR_BODY_PLACEHOLDER
             f"for (int64_t {self.index_name}=nt_begin; {self.index_name}<nt_end; ++{self.index_name}) {{\n"
             f"{common.indent_block(body, '    ')}\n}}"
         )
+        # Scalar stores to distinct words in one 32-byte GM transaction may
+        # still clobber one another across AIVs.  For a one-dimensional dense
+        # output, partition on 32-element boundaries; serialize layouts for
+        # which those boundaries cannot be established.
+        if len(context.outputs) == 1:
+            output = context.outputs[0]
+            info = context.tensors[output]
+            strides = info.source_strides or (info.attrs or {}).get("source_strides", ())
+            if info.ndim == 1 and len(strides) == 1:
+                safe = f"(({strides[0]}) == 1 && ((uintptr_t){output} % 32ULL) == 0)"
+                fallback = (
+                    f"const int64_t nt_block_total = (int64_t)GetBlockNum();\n"
+                    f"const int64_t nt_units = (({total}) + 31) / 32;\n"
+                    f"const int64_t nt_chunk = ((nt_units + nt_block_total - 1) / nt_block_total) * 32;\n"
+                    f"const bool nt_parallel = {safe};\n"
+                    f"const int64_t nt_begin = nt_parallel ? (int64_t)GetBlockIdx() * nt_chunk : 0;\n"
+                    f"const int64_t nt_end = nt_parallel ? (nt_begin + nt_chunk < ({total}) ? nt_begin + nt_chunk : ({total})) : ((int64_t)GetBlockIdx() == 0 ? ({total}) : 0);\n"
+                    f"for (int64_t {self.index_name}=nt_begin; {self.index_name}<nt_end; ++{self.index_name}) {{\n"
+                    f"{common.indent_block(body, '    ')}\n}}"
+                )
         selected = context.lowering_plans.get("scalar_tiles")
         task_body = fallback
         vector_body = self._vector_flat_plan(context, gm, total)
@@ -797,10 +822,56 @@ SCALAR_BODY_PLACEHOLDER
             plan, guard, arena = selected
             logical = allocate_private_symbol("nt_scalar_task", body, *names)
             tiled = plan.body.replace("GetBlockIdx()", logical)
+            # Only distribute row-major tasks whose output is a plain tile of
+            # complete rows. Other access maps can interleave physical writes
+            # even when the underlying storage is dense.
+            row_partition = len(context.outputs) == 1 and all(
+                str(axis) == "1" for axis in context.outer_axes[1:]
+            )
+            if row_partition:
+                output_info = context.tensors[context.outputs[0]]
+                attrs = output_info.attrs or {}
+                source_shape = tuple(map(str, output_info.source_shape))
+                app_shape = tuple(map(str, attrs.get("application_shape", ())))
+                templates = attrs.get("access_templates", ())
+                offsets = tuple(map(str, templates[0].get("offsets", ()))) if len(templates) == 1 else ()
+                try:
+                    import sympy
+
+                    symbols = {
+                        name: sympy.Symbol(name, integer=True)
+                        for name in ("outer_index", "value_0", "value_1")
+                    }
+                    expected = (symbols["outer_index"] + symbols["value_0"], symbols["value_1"])
+                    canonical_offsets = all(
+                        sympy.simplify(sympy.sympify(offset, locals=symbols) - expected[axis]) == 0
+                        for axis, offset in enumerate(offsets)
+                    )
+                except (TypeError, ValueError, SyntaxError, IndexError):
+                    canonical_offsets = False
+                row_partition = (
+                    len(source_shape) in (1, 2)
+                    and len(app_shape) == len(source_shape)
+                    and app_shape[0] == "1"
+                    and app_shape[1:] == source_shape[1:]
+                    and tuple(attrs.get("layout_operations", ())) == ("tile",)
+                    and not attrs.get("custom_tiling")
+                    and len(offsets) == len(source_shape)
+                    and canonical_offsets
+                )
+            aligned = (
+                f"(((uintptr_t){context.outputs[0]} % 32ULL) == 0)"
+                if row_partition else "false"
+            )
             task_body = (
                 f"if ({guard}) {{\n"
                 + common.indent_block("\n".join(arena), "    ")
-                + f"\n    for (int64_t {logical}=0; {logical}<({plan.tasks}); ++{logical}) {{\n"
+                + f"\n    const bool nt_task_parallel = {aligned};\n"
+                + f"    const int64_t nt_task_units = (({plan.tasks}) + 31) / 32;\n"
+                + "    const int64_t nt_task_chunk = ((nt_task_units + (int64_t)GetBlockNum() - 1) / (int64_t)GetBlockNum()) * 32;\n"
+                + "    const int64_t nt_task_begin = nt_task_parallel ? (int64_t)GetBlockIdx() * nt_task_chunk : 0;\n"
+                + f"    const int64_t nt_task_end = nt_task_parallel ? (nt_task_begin + nt_task_chunk < ({plan.tasks}) ? nt_task_begin + nt_task_chunk : ({plan.tasks})) : ((int64_t)GetBlockIdx() == 0 ? ({plan.tasks}) : 0);\n"
+                + f"    for (int64_t {logical}=nt_task_begin; {logical}<nt_task_end; ++{logical}) {{\n"
                 + common.indent_block(tiled, "        ")
                 + "\n    }\n} else {\n"
                 + common.indent_block(fallback, "    ")
