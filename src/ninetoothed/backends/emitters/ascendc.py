@@ -23,6 +23,46 @@ from ninetoothed.ir import Kernel, ssa
 _normalize_dtype = common.normalize_dtype
 
 
+def _is_flat_row_major_output(context, info):
+    """Prove that a scalar task index maps to the dense output's same index."""
+    attrs = info.attrs or {}
+    shape = tuple(map(str, info.source_shape))
+    axes = tuple(map(str, context.axes))
+    templates = attrs.get("access_templates", ())
+    if (
+        not shape
+        or len(axes) != 1
+        or any(str(axis) != "1" for axis in context.outer_axes[1:])
+        or len(templates) != 1
+        or attrs.get("custom_tiling")
+        or set(attrs.get("layout_operations", ())) - {"tile", "ravel", "flatten", "squeeze"}
+    ):
+        return False
+    offsets = tuple(map(str, templates[0].get("offsets", ())))
+    if len(offsets) != len(shape):
+        return False
+    try:
+        import sympy
+
+        names = set(re.findall(r"[A-Za-z_]\w*", " ".join((*shape, *axes, *offsets))))
+        symbols = {name: sympy.Symbol(name, integer=True, nonnegative=True) for name in names}
+        symbols.setdefault("outer_index", sympy.Symbol("outer_index", integer=True, nonnegative=True))
+        symbols.setdefault("value_0", sympy.Symbol("value_0", integer=True, nonnegative=True))
+        dims = [sympy.sympify(dim, locals=symbols) for dim in shape]
+        linear = symbols["outer_index"] * sympy.sympify(axes[0], locals=symbols) + symbols["value_0"]
+        remaining = linear
+        for axis, offset in enumerate(offsets):
+            trailing = sympy.prod(dims[axis + 1 :])
+            expected = remaining // trailing if axis + 1 < len(dims) else remaining
+            if sympy.simplify(sympy.sympify(offset, locals=symbols) - expected) != 0:
+                return False
+            if axis + 1 < len(dims):
+                remaining = sympy.Mod(remaining, trailing)
+    except (TypeError, ValueError, SyntaxError, ZeroDivisionError):
+        return False
+    return True
+
+
 # AscendC vector primitives for the flat elementwise lowering.  Counter-mode
 # overloads (dst, src..., count) are used throughout so each call maps to one
 # vector instruction sequence over a UB tile.  Signatures verified against the
@@ -620,7 +660,15 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
             # Only a direct pass-through of the single input is a copy; a fill
             # or a computed value must take the compute path below.
             if len(inputs) == 1 and stored == next(iter(inputs)):
-                pass
+                # VECIN's dequeue synchronizes MTE2 with the vector pipe,
+                # not with MTE3. Route through VECOUT to establish both
+                # dependencies before the input queue buffer is recycled.
+                lanes = 128 if dtype == "float16" else 64
+                lines.append(
+                    f"AscendC::Copy(nt_out, nt_l_{stored}, (uint64_t){lanes}, "
+                    f"(uint8_t)(nt_n / {lanes}), AscendC::CopyRepeatParams(1, 1, 8, 8));"
+                )
+                copy_only = False
             elif fill_only:
                 lines.append(
                     f"AscendC::Duplicate(nt_out, {constants[stored]}, nt_n);"
@@ -792,15 +840,16 @@ SCALAR_BODY_PLACEHOLDER
             f"{common.indent_block(body, '    ')}\n}}"
         )
         # Scalar stores to distinct words in one 32-byte GM transaction may
-        # still clobber one another across AIVs.  For a one-dimensional dense
-        # output, partition on 32-element boundaries; serialize layouts for
-        # which those boundaries cannot be established.
+        # still clobber one another across AIVs.  For a proven flat row-major
+        # output, partition on 32-element boundaries; serialize if the runtime
+        # storage is not dense, disjoint and aligned.
         if len(context.outputs) == 1:
             output = context.outputs[0]
             info = context.tensors[output]
             strides = info.source_strides or (info.attrs or {}).get("source_strides", ())
-            if info.ndim == 1 and len(strides) == 1:
-                safe = f"(({strides[0]}) == 1 && ((uintptr_t){output} % 32ULL) == 0)"
+            if (info.ndim == 1 and len(strides) == 1) or _is_flat_row_major_output(context, info):
+                storage_guard = dense_staging_memory_guard(context, context.variables, context.outputs)
+                safe = f"(({storage_guard}) && ((uintptr_t){output} % 32ULL) == 0)"
                 fallback = (
                     f"const int64_t nt_block_total = (int64_t)GetBlockNum();\n"
                     f"const int64_t nt_units = (({total}) + 31) / 32;\n"

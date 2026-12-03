@@ -23,6 +23,10 @@ def _increment(x, out):
     out = x + 1  # noqa: F841
 
 
+def _copy(x, out):
+    out = x  # noqa: F841
+
+
 def _scalar_arrangement(x, out, scale):
     return x.tile((128,)), out.tile((128,)), scale
 
@@ -67,6 +71,18 @@ def _softmax_row_arrangement(x, out):
 def _softmax_row(x, out):
     y = ntl.exp(x - ntl.max(x, axis=1)[:, None])
     out = y / ntl.sum(y, axis=1)[:, None]  # noqa: F841
+
+
+def _pool_layout(x, out):
+    x = x.tile((1, 1, 4, 4), strides=(-1, -1, 4, 4), floor_mode=True)
+    x = x.ravel().flatten(end_dim=4).flatten(start_dim=1).tile((128, -1))
+    out = out.tile((1, 1, 1, 1)).ravel().flatten(end_dim=4).flatten(start_dim=1).tile((128, -1))
+    out.dtype = out.dtype.squeeze(1)
+    return x, out
+
+
+def _pool_mean(x, out):
+    out = ntl.sum(x, axis=-1) / x.shape[-1]  # noqa: F841
 
 
 def _absolute(x, out):
@@ -293,6 +309,16 @@ def test_ascendc_scalar_tiles_identify_complete_rows():
     assert "const bool nt_task_parallel = (((uintptr_t)out % 32ULL) == 0)" in source
 
 
+def test_ascendc_flattened_output_uses_aligned_partition():
+    source = lower(
+        _pool_layout, _pool_mean,
+        (nt.Tensor(shape=(1, 3, 32, 32), dtype=nt.float32),
+         nt.Tensor(shape=(1, 3, 8, 8), dtype=nt.float32)),
+        backend="ascendc",
+    ).primary_source
+    assert "const int64_t nt_units" in source
+
+
 def test_ascendc_vector_tail_and_scalar_left_on_npu():
     import torch
 
@@ -401,6 +427,45 @@ def test_ascendc_scalar_tiles_parallel_rows_on_npu():
         torch.npu.synchronize()
         p = x.softmax(dim=1)
         torch.testing.assert_close(out, -(p * (p + 1e-8).log()).sum(dim=1), rtol=1e-3, atol=1e-3)
+
+
+def test_ascendc_flattened_output_on_npu():
+    import torch
+
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("NPU device required")
+    kernel = nt.make(
+        _pool_layout, _pool_mean,
+        (nt.Tensor(4, dtype=nt.float32), nt.Tensor(4, dtype=nt.float32)),
+        backend="ascendc", max_num_configs=1,
+    )
+    for batch, channels, height, width in ((1, 3, 32, 32), (1, 1, 16, 16), (2, 5, 20, 28)):
+        x = torch.randn((batch, channels, height, width), device="npu")
+        out = torch.full((batch, channels, height // 4, width // 4), -123.0, device="npu")
+        kernel(x, out)
+        torch.npu.synchronize()
+        torch.testing.assert_close(out, torch.nn.functional.avg_pool2d(x, 4), rtol=1e-3, atol=1e-3)
+
+
+def test_ascendc_vector_copy_pipeline_on_npu():
+    import torch
+
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("NPU device required")
+    for dtype in (torch.float16, torch.float32):
+        kernel = nt.make(
+            _arrangement, _copy,
+            (nt.Tensor(1, dtype=str(dtype)),) * 2,
+            backend="ascendc", max_num_configs=1,
+        )
+        x = torch.randn(1048576, device="npu", dtype=dtype)
+        for _ in range(3):
+            out = torch.full_like(x, -123)
+            kernel(x, out)
+            torch.npu.synchronize()
+            torch.testing.assert_close(out, x, rtol=0, atol=0)
 
 
 def test_ascendc_jit_aot_reload_and_numerics(tmp_path):
