@@ -1,6 +1,7 @@
 """AscendC scalar lowering through the shared typed SSA emitter."""
 
 import math
+import os
 import re
 from dataclasses import dataclass, replace
 from typing import Any
@@ -90,18 +91,52 @@ _VECTOR_UNARY = {
     "math.fabs": "Abs",
     "math.floor": "Floor",
     "math.ceil": "Ceil",
+    "math.round": "Round",
+    "math.trunc": "Trunc",
+    "math.rint": "Rint",
+    "math.sign": "Sign",
+    "math.erf": "Erf",
     "math.rsqrt": "Rsqrt",
     "math.reciprocal": "Reciprocal",
     "math.neg": "Neg",
     "arith.neg": "Neg",
 }
+# Composite unary recipes.  Each step is ("unary", Intrinsic) or
+# ("scalar", Intrinsic, literal); the first step reads the source tile and
+# every later step runs in place on the destination tile, so no scratch slot
+# is needed.  In-place vector ops are supported by AscendC for these
+# intrinsics.
+_VECTOR_RECIPES = {
+    # exp2(x) = exp(x * ln2)
+    "math.exp2": (("scalar", "Muls", "1.4426950408889634f"), ("unary", "Exp")),
+    # expm1(x) = exp(x) - 1
+    "math.expm1": (("unary", "Exp"), ("scalar", "Adds", "-1.0f")),
+    # log1p(x) = ln(1 + x)
+    "math.log1p": (("scalar", "Adds", "1.0f"), ("unary", "Ln")),
+    # log2(x) = ln(x) * log2(e)
+    "math.log2": (("unary", "Ln"), ("scalar", "Muls", "1.4426950408889634f")),
+    # log10(x) = ln(x) * log10(e)
+    "math.log10": (("unary", "Ln"), ("scalar", "Muls", "0.4342944819032518f")),
+    # sigmoid(x) = 1 / (1 + exp(-x))
+    "math.sigmoid": (
+        ("scalar", "Muls", "-1.0f"),
+        ("unary", "Exp"),
+        ("scalar", "Adds", "1.0f"),
+        ("unary", "Reciprocal"),
+    ),
+}
 # Scalar-right variants avoid materialising a constant tile.  Constant-left
 # operands are swapped for the commutative ops and duplicated otherwise.
 _VECTOR_SCALAR = {
     "arith.add": "Adds",
+    "arith.sub": "Subs",
     "arith.mul": "Muls",
+    "arith.div": "Divs",
+    "arith.truediv": "Divs",
     "arith.maximum": "Maxs",
     "arith.minimum": "Mins",
+    "arith.bitwise_and": "Ands",
+    "arith.bitwise_or": "Ors",
 }
 _VECTOR_COMMUTATIVE = {"arith.add", "arith.mul", "arith.maximum", "arith.minimum",
                        "arith.bitwise_and", "arith.bitwise_or", "arith.bitwise_xor"}
@@ -116,6 +151,22 @@ _VECTOR_CMP = {
     "cmp.ge": "CMPMODE::GE",
     "cmp.ne": "CMPMODE::NE",
 }
+
+# Whole-row reductions map onto the hardware reduce pipe; the identity fills
+# the tail of the last 64-element lane so a single mask covers every repeat.
+_VECTOR_REDUCE = {
+    "reduce.max": "WholeReduceMax",
+    "reduce.min": "WholeReduceMin",
+    "reduce.sum": "WholeReduceSum",
+    "reduce.mean": "WholeReduceSum",
+}
+_VECTOR_REDUCE_IDENTITY = {
+    "reduce.max": "(-::nt_inf())",
+    "reduce.min": "(::nt_inf())",
+    "reduce.sum": "(0.0f)",
+    "reduce.mean": "(0.0f)",
+}
+
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -339,7 +390,9 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
         footprint even for large polynomial approximations.  Returns None for
         graphs this plan cannot handle; the scalar fallback then applies.
         """
-        program = context.kernel.ssa
+        program = getattr(context.kernel, "ssa", None) or getattr(
+            context.kernel, "_ssa", None
+        )
 
         if program is None or len(program.blocks) != 1:
             return None
@@ -363,6 +416,7 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
             if op.opcode in {"arith.constant", "mem.data_ptr"}:
                 continue
             if op.opcode not in _VECTOR_BINARY and op.opcode not in _VECTOR_UNARY \
+                    and op.opcode not in _VECTOR_RECIPES \
                     and op.opcode not in _VECTOR_CMP and op.opcode != "select.where":
                 return None
             if op.regions:
@@ -523,7 +577,7 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
         element_bytes = 2 if dtype == "float16" else 4
         arena_per_unit = max(1024 * 4, next_offset)
         queues_per_unit = 2 * (len(inputs) + 1) * 1024 * element_bytes
-        scale = min(4, (176 * 1024) // (arena_per_unit + queues_per_unit))
+        scale = min(8, (168 * 1024) // (arena_per_unit + queues_per_unit))
 
         if scale < 1:
             return None
@@ -536,6 +590,7 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
             next_offset *= scale
 
         tile = 1024 * scale
+        context.scheduled_metadata["ascendc_vector_tile"] = tile
         # Always keep at least one value tile so Get<T>() is well formed.
         arena_bytes = max(tile * 4, next_offset)
 
@@ -613,6 +668,23 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
                         f"AscendC::Muls({dst}, {src}, ({type_name})(-1), nt_n);"
                     )
                     continue
+                recipe = _VECTOR_RECIPES.get(op.opcode)
+
+                if recipe is not None:
+                    for step_index, step in enumerate(recipe):
+                        step_src = src if step_index == 0 else dst
+
+                        if step[0] == "unary":
+                            lines.append(
+                                f"AscendC::{step[1]}({dst}, {step_src}, nt_n);"
+                            )
+                        else:
+                            lines.append(
+                                f"AscendC::{step[1]}({dst}, {step_src}, "
+                                f"({type_name})({step[2]}), nt_n);"
+                            )
+                    continue
+
                 fn = _VECTOR_UNARY.get(op.opcode)
 
                 if fn is None:
@@ -691,7 +763,8 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
             for name, offset in const_slots.items()
         )
         input_decls = "\n".join(
-            f"    AscendC::TQue<AscendC::TPosition::VECIN, 1> nt_qe_{name};" for name in inputs
+            f"    AscendC::TQue<AscendC::TPosition::VECIN, 2> nt_qe_{name};"
+            for name in inputs
         )
         global_decls = "\n".join(
             f"    AscendC::GlobalTensor<{type_name}> nt_gi_{name};"
@@ -713,6 +786,26 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
             f"        nt_l_{name} = nt_qe_{name}.DeQue<{type_name}>();"
             for name in inputs
         )
+        # Software pipeline: the first tile is prefetched before the loop and
+        # every iteration enqueues the next tile before computing the current
+        # one.  Combined with a queue depth of two this keeps MTE2, the vector
+        # pipe and MTE3 busy at the same time instead of serializing them.
+        prologue_copy = "\n".join(
+            f"        auto nt_p_{name} = nt_qe_{name}.AllocTensor<{type_name}>();\n"
+            f"        AscendC::DataCopy(nt_p_{name}, nt_gi_{name}[0], nt_n);\n"
+            f"        nt_qe_{name}.EnQue(nt_p_{name});"
+            for name in inputs
+        )
+        dequeue_inputs = "\n".join(
+            f"        auto nt_l_{name} = nt_qe_{name}.DeQue<{type_name}>();"
+            for name in inputs
+        )
+        prefetch_inputs = "\n".join(
+            f"            auto nt_n_{name} = nt_qe_{name}.AllocTensor<{type_name}>();\n"
+            f"            AscendC::DataCopy(nt_n_{name}, nt_gi_{name}[nt_next - nt_begin], nt_n);\n"
+            f"            nt_qe_{name}.EnQue(nt_n_{name});"
+            for name in inputs
+        )
         input_free = "\n".join(
             f"        nt_qe_{name}.FreeTensor(nt_l_{name});" for name in inputs
         )
@@ -728,7 +821,7 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
                 f"nt_l_{only_input}, nt_n);"
             )
         else:
-            out_decls = "    AscendC::TQue<AscendC::TPosition::VECOUT, 1> nt_qe_out;"
+            out_decls = "    AscendC::TQue<AscendC::TPosition::VECOUT, 2> nt_qe_out;"
             out_init = f"    pipe.InitBuffer(nt_qe_out, 2, {tile} * sizeof({type_name}));"
             out_alloc = f"        auto nt_out = nt_qe_out.AllocTensor<{type_name}>();"
             out_copy = (
@@ -739,10 +832,10 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
             )
 
         return f"""const int64_t nt_block_total = (int64_t)GetBlockNum();
-const int64_t nt_chunk = (({total}) + nt_block_total - 1) / nt_block_total;
+const int64_t nt_chunk = ((({total}) + nt_block_total * {tile} - 1) / (nt_block_total * {tile})) * {tile};
 const int64_t nt_begin = (int64_t)GetBlockIdx() * nt_chunk;
 const int64_t nt_end = nt_begin + nt_chunk < ({total}) ? nt_begin + nt_chunk : ({total});
-if (({layout_guard}) && nt_chunk % {tile} == 0 && ({total}) % {tile} == 0) {{
+if (({layout_guard}) && ({total}) % {tile} == 0) {{
     AscendC::TPipe pipe;
 {input_decls}
 {out_decls}
@@ -756,10 +849,16 @@ if (({layout_guard}) && nt_chunk % {tile} == 0 && ({total}) % {tile} == 0) {{
     auto nt_arena_mask = nt_arena.Get<uint8_t>();
 {slot_decls}
 {const_init}
+    const int64_t nt_n = {tile};
+    if (nt_begin < nt_end) {{
+{prologue_copy}
+    }}
     for (int64_t nt_base = nt_begin; nt_base < nt_end; nt_base += {tile}) {{
-        int64_t nt_n = nt_base + {tile} < nt_end ? {tile} : nt_end - nt_base;
-        if (nt_n != {tile}) {{ break; }}
-{input_copy}
+{dequeue_inputs}
+        const int64_t nt_next = nt_base + {tile};
+        if (nt_next < nt_end) {{
+{prefetch_inputs}
+        }}
 {out_alloc}
 {math_body}
 {out_copy}
@@ -769,9 +868,476 @@ if (({layout_guard}) && nt_chunk % {tile} == 0 && ({total}) % {tile} == 0) {{
 SCALAR_BODY_PLACEHOLDER
 }}"""
 
+    @staticmethod
+    def _cube_matmul_plan(context, gm, total):
+        if os.environ.get("NINETOOTHED_ASCENDC_CUBE", "0") != "1":
+            return None
+
+        """Lower a tiled ``linalg.dot`` accumulator to the Cube pipe.
+
+        The generic emitter renders ``linalg.dot`` as a scalar k-loop per output
+        element, i.e. M*N*K scalar multiply-adds with scalar GM reads -- the
+        reason the linear family sits near 0.05x.  Cube kernels stage both
+        factors GM -> L1 -> L0A/L0B and issue one ``Mmad`` per (BM, BN, BK) tile,
+        accumulating in L0C.  L0C is readable only by the cube core, while the
+        bias add is a vector op, so the two halves are split across the MIX
+        pair: the cube core writes the product to ``out`` and signals, the
+        vector core waits for that signal, adds the bias and rewrites ``out``.
+
+        Engaged when the SSA is a single ``linalg.dot`` in a reduction loop with
+        one bias add and one store, all operands sharing one float dtype, and
+        M/N/K exact multiples of the tile.
+        """
+        program = getattr(context.kernel, "ssa", None) or getattr(
+            context.kernel, "_ssa", None
+        )
+
+        if program is None or len(program.blocks) != 1:
+            return None
+
+        def walk(ops):
+            for op in ops:
+                yield op
+                for region in op.regions:
+                    yield from walk(region.operations)
+
+        operations = tuple(walk(program.blocks[0].operations))
+        dots = [op for op in operations if op.opcode == "linalg.dot"]
+
+        if len(dots) != 1:
+            return None
+        if not any(op.opcode == "scf.for" for op in operations):
+            return None
+
+        stores = [op for op in operations if op.opcode == "mem.store"]
+
+        if len(stores) != 1:
+            return None
+
+        target = str(stores[0].operands[1])
+
+        if target not in gm:
+            return None
+
+        by_result = {str(result.name): op for op in operations for result in op.results}
+
+        def origin(name):
+            op = by_result.get(name)
+
+            if op is None:
+                return None
+            if op.opcode in ("tensor.extract", "mem.load"):
+                source = str(op.operands[0])
+
+                return source if source in gm else None
+            if op.opcode in ("linalg.dot", "scf.for", "tensor.zeros", "shape.dim"):
+                return None
+            for ref in op.operands:
+                found = origin(str(ref))
+
+                if found is not None:
+                    return found
+            return None
+
+        dot = dots[0]
+        a_name = origin(str(dot.operands[0]))
+        b_name = origin(str(dot.operands[1]))
+
+        if a_name is None or b_name is None or a_name == b_name:
+            return None
+
+        staged = {
+            str(op.operands[0])
+            for op in operations
+            if op.opcode == "tensor.extract" and str(op.operands[0]) in gm
+        }
+        staged.discard(target)
+
+        if a_name not in staged or b_name not in staged:
+            return None
+
+        bias = {
+            str(ref)
+            for op in operations
+            if op.opcode == "arith.add"
+            for ref in op.operands
+            if str(ref) in gm and str(ref) != target
+        } - {a_name, b_name}
+
+        if len(bias) != 1:
+            return None
+
+        (c_name,) = bias
+
+        tensor_infos = dict(context.tensors)
+        dtypes = {
+            _normalize_dtype(tensor_infos[name].dtype)
+            for name in (a_name, b_name, c_name, target)
+        }
+
+        if len(dtypes) != 1:
+            return None
+
+        (dtype,) = dtypes
+
+        if dtype not in ("float16", "float32"):
+            return None
+
+        a_info = tensor_infos[a_name]
+        b_info = tensor_infos[b_name]
+        c_info = tensor_infos[c_name]
+        o_info = tensor_infos[target]
+
+        a_shape = a_info.source_shape or a_info.shape
+        b_shape = b_info.source_shape or b_info.shape
+        c_shape = c_info.source_shape or c_info.shape
+        o_shape = o_info.source_shape or o_info.shape
+
+        if any(len(shape) != 2 for shape in (a_shape, b_shape, c_shape, o_shape)):
+            return None
+
+        m_expr, k_expr = (str(v) for v in a_shape)
+        k2_expr, n_expr = (str(v) for v in b_shape)
+
+        block = [str(v) for v in (o_info.attrs or {}).get("application_shape", ())]
+
+        if len(block) != 2:
+            return None
+
+        bm, bn = block
+        bk = None
+
+        for shape in (a_info.attrs or {}).get("dtype_shapes", ()):
+            if len(shape) == 2:
+                bk = str(shape[1])
+
+        if bk is None:
+            return None
+
+        guard = dense_staging_memory_guard(context, (a_name, b_name, c_name), (target,))
+
+        if guard == "false":
+            return None
+
+        element_bytes = 4 if dtype == "float32" else 2
+        tile_type = "float" if dtype == "float32" else "half"
+        wide = dtype == "float32"
+
+        context.scheduled_metadata["ascendc_cube"] = True
+        context.scheduled_metadata["ascendc_vector_tile"] = 1
+
+        if wide:
+            bias_math = """            auto nt_res = nt_qo.AllocTensor<float>();
+            AscendC::Add(nt_res, nt_ub0, nt_ub1,
+                (uint32_t)(nt_cube_bm * nt_cube_bn));
+"""
+        else:
+            bias_math = """            auto nt_res = nt_qo.AllocTensor<half>();
+            AscendC::Cast(nt_res, nt_ub0, AscendC::RoundMode::CAST_NONE,
+                (uint32_t)(nt_cube_bm * nt_cube_bn));
+            AscendC::Add(nt_res, nt_res, nt_ub1,
+                (uint32_t)(nt_cube_bm * nt_cube_bn));
+"""
+
+        return f"""const int64_t nt_cube_m = ({m_expr});
+const int64_t nt_cube_n = ({n_expr});
+const int64_t nt_cube_k = ({k_expr});
+const int64_t nt_cube_k2 = ({k2_expr});
+const int64_t nt_cube_bm = ({bm});
+const int64_t nt_cube_bn = ({bn});
+const int64_t nt_cube_bk = ({bk});
+const bool nt_cube_ok = ({guard})
+    && (nt_cube_k == nt_cube_k2)
+    && (nt_cube_m % nt_cube_bm == 0) && (nt_cube_n % nt_cube_bn == 0)
+    && (nt_cube_k % nt_cube_bk == 0)
+    && ((nt_cube_bk * {element_bytes}) % 32 == 0)
+    && ((nt_cube_k - nt_cube_bk) * {element_bytes} % 32 == 0)
+    && ((nt_cube_bn * {element_bytes}) % 32 == 0)
+    && ((nt_cube_n - nt_cube_bn) * {element_bytes} % 32 == 0);
+if (nt_cube_ok) {{
+    const int64_t nt_tiles_n = nt_cube_n / nt_cube_bn;
+    const int64_t nt_tiles = (nt_cube_m / nt_cube_bm) * nt_tiles_n;
+    const int64_t nt_rounds = nt_cube_k / nt_cube_bk;
+    const uint8_t nt_a_blocks =
+        (uint8_t)(nt_cube_bm * nt_cube_bk * {element_bytes} / 512);
+    const uint8_t nt_b_blocks =
+        (uint8_t)(nt_cube_bk * nt_cube_bn * {element_bytes} / 512);
+    if ASCEND_IS_AIC {{
+        AscendC::TPipe pipe;
+        AscendC::TQue<AscendC::TPosition::A1, 2> nt_qa1;
+        AscendC::TQue<AscendC::TPosition::B1, 2> nt_qb1;
+        AscendC::TQue<AscendC::TPosition::A2, 2> nt_qa2;
+        AscendC::TQue<AscendC::TPosition::B2, 2> nt_qb2;
+        AscendC::TQue<AscendC::TPosition::CO1, 2> nt_qc;
+        pipe.InitBuffer(nt_qa1, 2, nt_cube_bm * nt_cube_bk * {element_bytes});
+        pipe.InitBuffer(nt_qb1, 2, nt_cube_bk * nt_cube_bn * {element_bytes});
+        pipe.InitBuffer(nt_qa2, 2, nt_cube_bm * nt_cube_bk * {element_bytes});
+        pipe.InitBuffer(nt_qb2, 2, nt_cube_bk * nt_cube_bn * {element_bytes});
+        pipe.InitBuffer(nt_qc, 2, nt_cube_bm * nt_cube_bn * sizeof(float));
+        AscendC::GlobalTensor<{tile_type}> nt_ga;
+        nt_ga.SetGlobalBuffer((__gm__ {tile_type}*)({gm[a_name]}),
+            nt_cube_m * nt_cube_k);
+        AscendC::GlobalTensor<{tile_type}> nt_gb;
+        nt_gb.SetGlobalBuffer((__gm__ {tile_type}*)({gm[b_name]}),
+            nt_cube_k * nt_cube_n);
+        AscendC::GlobalTensor<{tile_type}> nt_go;
+        nt_go.SetGlobalBuffer((__gm__ {tile_type}*)({gm[target]}),
+            nt_cube_m * nt_cube_n);
+        for (int64_t nt_t = (int64_t)GetBlockIdx(); nt_t < nt_tiles;
+             nt_t += (int64_t)GetBlockNum()) {{
+            const int64_t nt_row = (nt_t / nt_tiles_n) * nt_cube_bm;
+            const int64_t nt_col = (nt_t % nt_tiles_n) * nt_cube_bn;
+            auto nt_c = nt_qc.AllocTensor<float>();
+            for (int64_t nt_r = 0; nt_r < nt_rounds; ++nt_r) {{
+                const int64_t nt_off = nt_r * nt_cube_bk;
+                auto nt_a1 = nt_qa1.AllocTensor<{tile_type}>();
+                AscendC::DataCopy(nt_a1, nt_ga[nt_row * nt_cube_k + nt_off],
+                    AscendC::DataCopyParams(nt_cube_bm,
+                        nt_cube_bk * {element_bytes} / 32,
+                        (nt_cube_k - nt_cube_bk) * {element_bytes} / 32, 0));
+                nt_qa1.EnQue(nt_a1);
+                auto nt_b1 = nt_qb1.AllocTensor<{tile_type}>();
+                AscendC::DataCopy(nt_b1, nt_gb[nt_off * nt_cube_n + nt_col],
+                    AscendC::DataCopyParams(nt_cube_bk,
+                        nt_cube_bn * {element_bytes} / 32,
+                        (nt_cube_n - nt_cube_bn) * {element_bytes} / 32, 0));
+                nt_qb1.EnQue(nt_b1);
+                nt_a1 = nt_qa1.DeQue<{tile_type}>();
+                nt_b1 = nt_qb1.DeQue<{tile_type}>();
+                auto nt_a2 = nt_qa2.AllocTensor<{tile_type}>();
+                AscendC::LoadData(nt_a2, nt_a1,
+                    AscendC::LoadData2DParams(0, nt_a_blocks, 1, 0, 0, false, 0));
+                nt_qa2.EnQue(nt_a2);
+                auto nt_b2 = nt_qb2.AllocTensor<{tile_type}>();
+                AscendC::LoadData(nt_b2, nt_b1,
+                    AscendC::LoadData2DParams(0, nt_b_blocks, 1, 0, 0, false, 0));
+                nt_qb2.EnQue(nt_b2);
+                nt_a2 = nt_qa2.DeQue<{tile_type}>();
+                nt_b2 = nt_qb2.DeQue<{tile_type}>();
+                AscendC::Mmad(nt_c, nt_a2, nt_b2,
+                    AscendC::MmadParams((uint16_t)nt_cube_bm, (uint16_t)nt_cube_bn,
+                        (uint16_t)nt_cube_bk, (uint8_t)0, false, nt_r == 0));
+                nt_qa2.FreeTensor(nt_a2);
+                nt_qb2.FreeTensor(nt_b2);
+                nt_qa1.FreeTensor(nt_a1);
+                nt_qb1.FreeTensor(nt_b1);
+            }}
+            nt_qc.EnQue(nt_c);
+            nt_c = nt_qc.DeQue<float>();
+            AscendC::DataCopy(nt_go[nt_row * nt_cube_n + nt_col], nt_c,
+                AscendC::DataCopyParams(nt_cube_bm, nt_cube_bn * 4 / 32, 0,
+                    (nt_cube_n - nt_cube_bn) * 4 / 32));
+            nt_qc.FreeTensor(nt_c);
+        }}
+        AscendC::SetFlag<AscendC::HardEvent::FIX_MTE3>(0);
+        AscendC::WaitFlag<AscendC::HardEvent::FIX_MTE3>(0);
+        AscendC::PipeBarrier<PIPE_ALL>();
+        AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(0x8);
+    }}
+    if ASCEND_IS_AIV {{
+        AscendC::TPipe pipe;
+        AscendC::TQue<AscendC::TPosition::VECIN, 2> nt_qi;
+        AscendC::TQue<AscendC::TPosition::VECOUT, 2> nt_qo;
+        pipe.InitBuffer(nt_qi, 2, nt_cube_bm * nt_cube_bn * {element_bytes});
+        pipe.InitBuffer(nt_qo, 2, nt_cube_bm * nt_cube_bn * {element_bytes});
+        AscendC::GlobalTensor<{tile_type}> nt_gc;
+        nt_gc.SetGlobalBuffer((__gm__ {tile_type}*)({gm[c_name]}),
+            nt_cube_m * nt_cube_n);
+        AscendC::GlobalTensor<{tile_type}> nt_go;
+        nt_go.SetGlobalBuffer((__gm__ {tile_type}*)({gm[target]}),
+            nt_cube_m * nt_cube_n);
+        AscendC::CrossCoreWaitFlag(0x8);
+        AscendC::PipeBarrier<PIPE_ALL>();
+        for (int64_t nt_t = (int64_t)GetBlockIdx(); nt_t < nt_tiles;
+             nt_t += (int64_t)GetBlockNum()) {{
+            const int64_t nt_row = (nt_t / nt_tiles_n) * nt_cube_bm;
+            const int64_t nt_col = (nt_t % nt_tiles_n) * nt_cube_bn;
+            auto nt_ub0 = nt_qi.AllocTensor<{tile_type}>();
+            AscendC::DataCopy(nt_ub0, nt_go[nt_row * nt_cube_n + nt_col],
+                AscendC::DataCopyParams(nt_cube_bm, nt_cube_bn * {element_bytes} / 32,
+                    (nt_cube_n - nt_cube_bn) * {element_bytes} / 32, 0));
+            nt_qi.EnQue(nt_ub0);
+            auto nt_ub1 = nt_qi.AllocTensor<{tile_type}>();
+            AscendC::DataCopy(nt_ub1, nt_gc[nt_row * nt_cube_n + nt_col],
+                AscendC::DataCopyParams(nt_cube_bm, nt_cube_bn * {element_bytes} / 32,
+                    (nt_cube_n - nt_cube_bn) * {element_bytes} / 32, 0));
+            nt_qi.EnQue(nt_ub1);
+            nt_ub0 = nt_qi.DeQue<{tile_type}>();
+            nt_ub1 = nt_qi.DeQue<{tile_type}>();
+{bias_math}            nt_qo.EnQue(nt_res);
+            nt_res = nt_qo.DeQue<{tile_type}>();
+            AscendC::DataCopy(nt_go[nt_row * nt_cube_n + nt_col], nt_res,
+                AscendC::DataCopyParams(nt_cube_bm, nt_cube_bn * {element_bytes} / 32, 0,
+                    (nt_cube_n - nt_cube_bn) * {element_bytes} / 32));
+            nt_qo.FreeTensor(nt_res);
+            nt_qi.FreeTensor(nt_ub0);
+            nt_qi.FreeTensor(nt_ub1);
+        }}
+    }}
+}} else {{
+SCALAR_BODY_PLACEHOLDER
+}}"""
+
+    @staticmethod
+    def _vector_row_reduce_plan(context, gm, total):
+        """Lower a whole-row reduction to the hardware reduce pipe.
+
+        The scalar fallback walks a reduced axis one element at a time, so a
+        (M, K) -> (M,) reduce costs K serialized GM loads per output.  CANN
+        champion kernels DMA a slab of rows into UB and issue one
+        ``WholeReduceMax``/``Sum``/``Min`` over it.  Two hardware details, both
+        established empirically on 910B2, drive the emission below:
+
+        * ``WholeReduce*`` defaults to ``ReduceOrder::ORDER_VALUE_INDEX``, so it
+          writes (value, index) pairs; the value of repeat i sits at 2 * i.
+        * ``srcRepStride`` counts 32-byte blocks (8 fp32 lanes), so a repeat
+          advances by ``stride * 8`` elements.
+
+        Rows are batched and double buffered: the next slab is enqueued before
+        the current one is reduced.  Returns None outside the supported shape.
+        """
+        program = context.kernel.ssa
+
+        if program is None or len(program.blocks) != 1:
+            return None
+
+        operations = program.blocks[0].operations
+
+        if len(operations) != 2:
+            return None
+
+        reduce_op, store = operations
+
+        if reduce_op.opcode not in _VECTOR_REDUCE or store.opcode != "mem.store":
+            return None
+        if reduce_op.regions or store.regions or len(reduce_op.operands) != 1:
+            return None
+        if str(reduce_op.attrs.get("axis")) != "1":
+            return None
+
+        source = str(reduce_op.operands[0])
+        target = str(store.operands[1])
+
+        if str(store.operands[0]) != str(reduce_op.results[0].name):
+            return None
+        if target != store.attrs.get("target") or target not in gm:
+            return None
+        if source not in gm or source == target:
+            return None
+
+        tensor_infos = dict(context.tensors)
+        dtype = _normalize_dtype(tensor_infos[target].dtype)
+
+        if dtype != "float32":
+            return None
+        if _normalize_dtype(tensor_infos[source].dtype) != dtype:
+            return None
+
+        input_shape = tensor_infos[source].source_shape or tensor_infos[source].shape
+        output_shape = tensor_infos[target].source_shape or tensor_infos[target].shape
+
+        if len(input_shape) != 2 or len(output_shape) != 1:
+            return None
+
+        rows, width = (str(value) for value in input_shape)
+
+        if not width.isdecimal() or rows != str(output_shape[0]):
+            return None
+
+        width = int(width)
+
+        if width <= 0 or width % 8 or width > 8192:
+            return None
+        # A row wider than one 64-lane repeat must be repeat aligned.
+        if width > 64 and width % 64:
+            return None
+
+        guard = dense_staging_memory_guard(context, (source,), (target,))
+
+        if guard == "false":
+            return None
+
+        lanes = 64
+        batch = max(1, min(128, 65536 // width))
+        mask = width if width <= lanes else lanes
+        per_row = 1 if width <= lanes else width // lanes
+        src_stride = width // 8 if width <= lanes else 8
+        fn = _VECTOR_REDUCE[reduce_op.opcode]
+
+        if reduce_op.opcode == "reduce.max":
+            step = "nt_acc = nt_v > nt_acc ? nt_v : nt_acc;"
+        elif reduce_op.opcode == "reduce.min":
+            step = "nt_acc = nt_v < nt_acc ? nt_v : nt_acc;"
+        else:
+            step = "nt_acc = nt_acc + nt_v;"
+
+        if per_row == 1:
+            store_rows = (
+                "        for (int64_t nt_i = 0; nt_i < nt_n; ++nt_i) {\n"
+                "            nt_go.SetValue(nt_batch + nt_i, nt_part.GetValue(nt_i * 2));\n"
+                "        }"
+            )
+        else:
+            store_rows = (
+                "        for (int64_t nt_i = 0; nt_i < nt_n; ++nt_i) {\n"
+                f"            float nt_acc = nt_part.GetValue(nt_i * {per_row * 2});\n"
+                f"            for (int32_t nt_k = 1; nt_k < {per_row}; ++nt_k) {{\n"
+                f"                const float nt_v = nt_part.GetValue((nt_i * {per_row} + nt_k) * 2);\n"
+                f"                {step}\n"
+                "            }\n"
+                "            nt_go.SetValue(nt_batch + nt_i, nt_acc);\n"
+                "        }"
+            )
+
+        context.scheduled_metadata["ascendc_vector_tile"] = 1
+
+        return f"""const int64_t nt_block_total = (int64_t)GetBlockNum();
+const int64_t nt_units = (({total}) + 31) / 32;
+const int64_t nt_chunk = ((nt_units + nt_block_total - 1) / nt_block_total) * 32;
+const int64_t nt_begin = (int64_t)GetBlockIdx() * nt_chunk;
+const int64_t nt_end = nt_begin + nt_chunk < ({total}) ? nt_begin + nt_chunk : ({total});
+if ({guard}) {{
+    AscendC::TPipe pipe;
+    AscendC::TQue<AscendC::TPosition::VECIN, 2> nt_qe_row;
+    pipe.InitBuffer(nt_qe_row, 2, {batch * width} * sizeof(float));
+    AscendC::TBuf<AscendC::TPosition::VECCALC> nt_reduce_buf;
+    pipe.InitBuffer(nt_reduce_buf, {max(batch * per_row * 2, 8)} * sizeof(float));
+    AscendC::GlobalTensor<float> nt_gx;
+    nt_gx.SetGlobalBuffer((__gm__ float*)({gm[source]}), ({total}) * {width});
+    AscendC::GlobalTensor<float> nt_go;
+    nt_go.SetGlobalBuffer((__gm__ float*)({gm[target]}), {total});
+    auto nt_part = nt_reduce_buf.Get<float>();
+    if (nt_begin < nt_end) {{
+        const int64_t nt_first = (nt_begin + {batch} <= nt_end) ? {batch} : (nt_end - nt_begin);
+        auto nt_p = nt_qe_row.AllocTensor<float>();
+        AscendC::DataCopy(nt_p, nt_gx[nt_begin * {width}], nt_first * {width});
+        nt_qe_row.EnQue(nt_p);
+    }}
+    int64_t nt_next = nt_begin + {batch};
+    for (int64_t nt_row_index = nt_begin; nt_row_index < nt_end; nt_row_index += {batch}) {{
+        const int64_t nt_batch = nt_row_index;
+        const int64_t nt_n = (nt_row_index + {batch} <= nt_end) ? {batch} : (nt_end - nt_row_index);
+        auto nt_row = nt_qe_row.DeQue<float>();
+        if (nt_next < nt_end) {{
+            const int64_t nt_follow = (nt_next + {batch} <= nt_end) ? {batch} : (nt_end - nt_next);
+            auto nt_p = nt_qe_row.AllocTensor<float>();
+            AscendC::DataCopy(nt_p, nt_gx[nt_next * {width}], nt_follow * {width});
+            nt_qe_row.EnQue(nt_p);
+        }}
+        nt_next += {batch};
+        AscendC::{fn}(nt_part, nt_row, {mask}, (int32_t)(nt_n * {per_row}), 1, 1, {src_stride});
+        nt_qe_row.FreeTensor(nt_row);
+{store_rows}
+    }}
+}} else {{
+SCALAR_BODY_PLACEHOLDER
+}}"""
+
+
     def render_module(self, context: ModuleRenderContext) -> str:
         body = c_integer_expr(context.body)
         total = c_integer_expr(context.total)
+        total_c = total
         names = (*context.variables, *context.outputs, *context.shape_params)
         gm = {}
 
@@ -799,12 +1365,21 @@ SCALAR_BODY_PLACEHOLDER
                     *half_storage.values(),
                 )
 
-        parameters = [
-            f"GM_ADDR {gm[name]}"
-            if name in gm
-            else _auxiliary_param(name, context.tensors)
-            for name in names
-        ]
+        parameters = (
+            ["GM_ADDR nt_args_gm"]
+            + [
+                _auxiliary_param(name, context.tensors)
+                for name in names
+                if name not in gm
+            ]
+            if _use_arg_block()
+            else [
+                f"GM_ADDR {gm[name]}"
+                if name in gm
+                else _auxiliary_param(name, context.tensors)
+                for name in names
+            ]
+        )
         host_parameters = [
             _auxiliary_param(name, context.tensors, half_storage) for name in names
         ]
@@ -827,6 +1402,30 @@ SCALAR_BODY_PLACEHOLDER
             f"    __gm__ {self.type_name(context.tensors[name].dtype)}* {name} = (__gm__ {self.type_name(context.tensors[name].dtype)}*){pointer};"
             for name, pointer in gm.items()
         )
+        # Passing the device pointers as immediate kernel arguments makes every
+        # launch with a fresh output allocation a cache miss in the runtime.
+        # Measured on 910B2: an identical launch costs ~8 us, a launch whose
+        # pointer arguments changed costs ~35 us.  The block address below is
+        # constant, so the runtime sees the same arguments on every call while
+        # the actual pointers travel through a small device buffer.
+        use_arg_block = _use_arg_block() and bool(gm)
+        arg_block_slots = 0
+
+        if use_arg_block and gm:
+            loads = []
+
+            for name in gm:
+                loads.append(
+                    f"    __gm__ uint8_t* {gm[name]} = (__gm__ uint8_t*)(uintptr_t)nt_arg_words[{arg_block_slots}];"
+                )
+                arg_block_slots += 1
+
+            casts = (
+                "    __gm__ uint64_t* nt_arg_words = (__gm__ uint64_t*)nt_args_gm;\n"
+                + "\n".join(loads)
+                + "\n"
+                + casts
+            )
         # Follow the CANN champion-kernel pattern: each AIV sub-block owns one
         # contiguous chunk of the flat task domain.  GetBlockIdx() enumerates
         # sub-blocks and GetBlockNum() is their total, so chunking has no gaps
@@ -860,9 +1459,25 @@ SCALAR_BODY_PLACEHOLDER
                     f"for (int64_t {self.index_name}=nt_begin; {self.index_name}<nt_end; ++{self.index_name}) {{\n"
                     f"{common.indent_block(body, '    ')}\n}}"
                 )
-        selected = context.lowering_plans.get("scalar_tiles")
+        cube_body = self._cube_matmul_plan(context, gm, total)
+        selected = None if cube_body is not None else context.lowering_plans.get(
+            "scalar_tiles"
+        )
         task_body = fallback
-        vector_body = self._vector_flat_plan(context, gm, total)
+        vector_body = (
+            None if cube_body is not None else self._vector_flat_plan(context, gm, total)
+        )
+        row_reduce_body = (
+            None
+            if cube_body is not None
+            else self._vector_row_reduce_plan(context, gm, total)
+        )
+
+        if cube_body is not None:
+            task_body = cube_body.replace("SCALAR_BODY_PLACEHOLDER", fallback)
+
+        if row_reduce_body is not None:
+            task_body = row_reduce_body.replace("SCALAR_BODY_PLACEHOLDER", fallback)
 
         if vector_body is not None:
             task_body = vector_body.replace("SCALAR_BODY_PLACEHOLDER", fallback)
@@ -942,6 +1557,46 @@ SCALAR_BODY_PLACEHOLDER
             f"(GM_ADDR)(uintptr_t){name}" if name in gm else name for name in names
         ]
         kernel_name = context.kernel.kernel_name
+        grid_tile = context.scheduled_metadata.get("ascendc_vector_tile", 4096)
+        grid_cap = os.environ.get("NINETOOTHED_ASCENDC_BLOCKS", "48")
+        cube = bool(context.scheduled_metadata.get("ascendc_cube"))
+        kernel_type_line = (
+            "    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_1);"
+            if cube
+            else "    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);"
+        )
+        cube_guard = (
+            ""
+            if cube
+            else "#ifdef __DAV_C220_CUBE__\n    return;\n#endif\n"
+        )
+        if cube:
+            grid_cap = os.environ.get("NINETOOTHED_ASCENDC_CUBE_BLOCKS", "24")
+
+        if use_arg_block:
+            arguments = ["(GM_ADDR)(uintptr_t)nt_arg_dev"] + [
+                name for name in names if name not in gm
+            ]
+
+        if use_arg_block:
+            words = "\n".join(
+                f"    nt_words[{index}] = (uint64_t){name};"
+                for index, name in enumerate(gm)
+            )
+            arg_block = f"""    static uint64_t* nt_arg_dev = nullptr;
+    static uint64_t* nt_arg_host = nullptr;
+
+    if (nt_arg_dev == nullptr) {{
+        aclrtMalloc((void**)&nt_arg_dev, 256, ACL_MEM_MALLOC_HUGE_FIRST);
+        aclrtMallocHost((void**)&nt_arg_host, 256);
+    }}
+
+    uint64_t* nt_words = nt_arg_host;
+{words}
+    aclrtMemcpy(nt_arg_dev, 256, nt_words, 256, ACL_MEMCPY_HOST_TO_DEVICE);
+"""
+        else:
+            arg_block = ""
 
         return f"""// Generated by NineToothed's AscendC SSA backend.
 #include "kernel_operator.h"
@@ -954,18 +1609,20 @@ using namespace AscendC;
 extern "C" __global__ __aicore__ void {kernel_name}_kernel(
 {_render_signature_params(parameters)}
 ) {{
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
-#ifdef __DAV_C220_CUBE__
-    return;
-#endif
-{casts}
+{kernel_type_line}
+{cube_guard}{casts}
 {common.indent_block(task_body, "    ")}
 }}
 extern "C" int launch_{kernel_name}(
 {_render_signature_params(host_parameters)}
 ) {{
 {decode}
-    {kernel_name}_kernel<<<64, nullptr, {stream}>>>({", ".join(arguments)});
+{arg_block}    // 910B2 exposes 48 AIV sub-cores; one tile per sub-core is the natural
+    // granularity, and exceeding it only adds wave quantisation.
+    int64_t nt_blocks = (({total_c}) + {grid_tile} - 1) / {grid_tile};
+    if (nt_blocks > {grid_cap}) {{ nt_blocks = {grid_cap}; }}
+    if (nt_blocks < 1) {{ nt_blocks = 1; }}
+    {kernel_name}_kernel<<<(uint32_t)nt_blocks, nullptr, {stream}>>>({", ".join(arguments)});
     return 0;
 }}
 """
@@ -1204,6 +1861,12 @@ __aicore__ inline float ninetoothed_rand_uniform(
         )
 
     return "\n\n".join(lines)
+
+
+def _use_arg_block() -> bool:
+    """Whether pointer arguments travel through a device-side argument block."""
+
+    return os.environ.get("NINETOOTHED_ASCENDC_ARG_BLOCK", "0") != "0"
 
 
 def _render_signature_params(params: list[str]) -> str:

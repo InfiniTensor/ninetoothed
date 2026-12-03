@@ -7,6 +7,7 @@ import shutil
 import struct
 import sys
 import tempfile
+import threading
 import weakref
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -233,6 +234,11 @@ def _materialize_lazy(compilation, *, output_dir=None, mode="jit") -> Handle:
     # host latency, where CUDA-graph replay is unavailable).
     specialization_by_signature: dict[tuple, Handle] = {}
     handle = None
+    # Repeat-invocation slot: identical argument objects with unchanged
+    # tensor state dispatch straight to the resolved handle.  Dynamic
+    # specialization only depends on static metadata, so this is safe as long
+    # as the cheap per-call signature still matches.
+    repeat = {"objects": None, "signature": None, "specialized": None}
 
     def update_handle(source_handle) -> None:
         if handle is not None:
@@ -247,6 +253,15 @@ def _materialize_lazy(compilation, *, output_dir=None, mode="jit") -> Handle:
 
     def launch(*args, **kwargs):
         nonlocal handle
+
+        fast_signature = _fast_call_signature(args) if not kwargs else None
+        repeated = repeat["specialized"] if fast_signature is not None else None
+
+        if repeated is not None:
+            if _repeat_objects_match(args, repeat["objects"]) and (
+                fast_signature == repeat["signature"]
+            ):
+                return repeated._launch(*args, **kwargs)
 
         # A specialization depends only on static tensor metadata and literal
         # scalar values, not on tensor identity.  Cache the resolved handle by
@@ -313,6 +328,11 @@ def _materialize_lazy(compilation, *, output_dir=None, mode="jit") -> Handle:
                     )
                 specialization_by_signature[signature] = specialized
             update_handle(specialized)
+
+        if fast_signature is not None:
+            repeat["objects"] = _repeat_objects(args)
+            repeat["signature"] = fast_signature
+            repeat["specialized"] = specialized
 
         return specialized(
             *args,
@@ -1016,6 +1036,122 @@ def _runtime_static_identity(args, kwargs):
     )
 
 
+def _fast_meta_signature(args):
+    """Per-call signature that ignores tensor data pointers.
+
+    A prepared launch whose device pointers can be rebound is reusable for any
+    call with the same static tensor metadata, so freshly allocated outputs do
+    not force a full re-preparation.
+    """
+
+    parts = []
+
+    for value in args:
+        shape = getattr(value, "shape", None)
+
+        if shape is None or not hasattr(value, "dtype"):
+            parts.append(value)
+            continue
+
+        stride = getattr(value, "stride", None)
+
+        try:
+            parts.append(
+                (
+                    tuple(shape),
+                    tuple(stride()) if callable(stride) else None,
+                    value.dtype,
+                    getattr(value, "device", None),
+                )
+            )
+        except Exception:  # noqa: BLE001 - unknown stand-ins bypass the fast path
+            return None
+
+    return tuple(parts)
+
+
+_CALL_SIGNATURE_HINT = threading.local()
+_FAST_DEBUG = bool(os.environ.get("NINETOOTHED_FAST_DEBUG"))
+
+
+
+def _repeat_objects(args):
+    """Remember call arguments without pinning the previous output allocation.
+
+    Holding a strong reference to the last call's output forces the caching
+    allocator to hand out a fresh block on every call, which costs far more
+    than the launch itself.
+    """
+
+    return tuple(
+        weakref.ref(value) if hasattr(value, "data_ptr") else value
+        for value in args
+    )
+
+
+def _repeat_objects_match(args, stored):
+    if stored is None or len(args) != len(stored):
+        return False
+
+    for current, previous in zip(args, stored):
+        if isinstance(previous, weakref.ReferenceType):
+            if previous() is not current:
+                return False
+        elif current is not previous:
+            return False
+
+    return True
+
+
+
+def _fast_call_signature(args):
+    """Cheap per-call signature for the repeat-invocation fast path.
+
+    Identity of the argument objects is checked separately; this captures the
+    mutable tensor state that can change without replacing the object (shape,
+    pointer, strides, dtype, device) plus the literal value of scalar arguments.
+    """
+
+    hint = getattr(_CALL_SIGNATURE_HINT, "entry", None)
+
+    if hint is not None:
+        objects, signature = hint
+
+        if len(args) == len(objects) and all(
+            current is previous for current, previous in zip(args, objects)
+        ):
+            return signature
+
+    parts = []
+
+    for value in args:
+        pointer = getattr(value, "data_ptr", None)
+
+        if pointer is None:
+            parts.append(value)
+            continue
+
+        stride = getattr(value, "stride", None)
+
+        try:
+            parts.append(
+                (
+                    pointer(),
+                    tuple(value.shape),
+                    tuple(stride()) if callable(stride) else None,
+                    value.dtype,
+                    value.device,
+                )
+            )
+        except Exception:  # noqa: BLE001 - unknown stand-ins bypass the fast path
+            return None
+
+    signature = tuple(parts)
+    _CALL_SIGNATURE_HINT.entry = (tuple(args), signature)
+
+    return signature
+
+
 def _two_tensor_call_identity(call_key):
     return (call_key[3], call_key[11], call_key[1], call_key[2])
 
@@ -1086,6 +1222,13 @@ def _verified_runtime_launch(launch):
     active_identity = None
     active = None
     prepared_calls = {}
+    repeat = {
+        "objects": None,
+        "signature": None,
+        "prepared": None,
+        "meta": None,
+        "rebind": None,
+    }
 
     def evict(identity, token):
         nonlocal active, active_identity
@@ -1117,7 +1260,77 @@ def _verified_runtime_launch(launch):
 
         return prepared
 
+    def remember_repeat(args, kwargs, prepared):
+        if kwargs or prepared is None:
+            repeat["objects"] = None
+            repeat["prepared"] = None
+            repeat["meta"] = None
+            repeat["rebind"] = None
+
+            return
+
+        signature = _fast_call_signature(args)
+
+        if signature is None:
+            repeat["objects"] = None
+            repeat["prepared"] = None
+            repeat["meta"] = None
+            repeat["rebind"] = None
+
+            return
+
+        repeat["objects"] = _repeat_objects(args)
+        repeat["signature"] = signature
+        repeat["prepared"] = prepared
+        # Freshly allocated tensors (a new output every call) keep the same
+        # static metadata but a new device address.  When the invocation plan
+        # can rebind pointers, such calls reuse the prepared launch as well.
+        repeat["meta"] = _fast_meta_signature(args)
+        repeat["rebind"] = getattr(
+            prepared.invocation_plan,
+            "rebind",
+            None,
+        )
+
     def verified(*args, **kwargs):
+        prepared = repeat["prepared"]
+
+        if _FAST_DEBUG:
+            print(
+                "dbg verified",
+                "rebind=", repeat["rebind"] is not None,
+                "prepared=", prepared is not None,
+                "meta_match=",
+                repeat["rebind"] is not None
+                and _fast_meta_signature(args) == repeat["meta"],
+                "nargs=", len(args),
+            )
+
+        if not kwargs and prepared is not None:
+            if _repeat_objects_match(args, repeat["objects"]):
+                signature = _fast_call_signature(args)
+
+                if signature is not None and signature == repeat["signature"]:
+                    direct = getattr(prepared.invocation_plan, "direct_invoke", None)
+
+                    if direct is not None:
+                        return direct()
+
+                    return prepared.invoker(prepared, args, kwargs)
+
+        if not kwargs and repeat["rebind"] is not None:
+            # Same static metadata, new device addresses: only the pointers
+            # have to be rebound before the launch.
+            if _fast_meta_signature(args) == repeat["meta"]:
+                return repeat["rebind"](args)
+
+            if _FAST_DEBUG:
+                print(
+                    "ninetoothed: meta miss",
+                    _fast_meta_signature(args),
+                    repeat["meta"],
+                )
+
         active_snapshot = active
         active_identity_snapshot = active_identity
         call_key = (
@@ -1142,11 +1355,14 @@ def _verified_runtime_launch(launch):
                 call_key=call_key,
             )
         ):
-            return active_snapshot.invoker(
+            result = active_snapshot.invoker(
                 active_snapshot,
                 args,
                 kwargs,
             )
+            remember_repeat(args, kwargs, active_snapshot)
+
+            return result
 
         cached = prepared_calls.pop(identity, None)
 
@@ -1158,6 +1374,7 @@ def _verified_runtime_launch(launch):
         ):
             prepared_calls[identity] = cached
             activate(identity, cached)
+            remember_repeat(args, kwargs, cached)
 
             return cached.invoker(cached, args, kwargs)
 
@@ -1169,8 +1386,11 @@ def _verified_runtime_launch(launch):
             prepared,
         )
 
-        return prepared.invoker(
-            cached_prepared or prepared,
+        resolved_prepared = cached_prepared or prepared
+        remember_repeat(args, kwargs, resolved_prepared)
+
+        return resolved_prepared.invoker(
+            resolved_prepared,
             args,
             kwargs,
         )
@@ -1321,9 +1541,17 @@ def _runtime_wrapper(
             "requires_values",
             True,
         )
+        # Invocation plans that capture the concrete argument values at
+        # preparation time keep their own identity guards, so rebinding the
+        # call values on every launch is redundant work.
+        captures_values = invocation_plan is not None and getattr(
+            invocation_plan,
+            "captures_values",
+            False,
+        )
         resolved = (
             ((), ())
-            if static_invocation
+            if static_invocation or captures_values
             else (
                 prepared.binding_plan.resolve(flatten_tensors=low_level)
                 if prepared.binding_plan is not None

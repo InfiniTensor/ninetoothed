@@ -198,6 +198,42 @@ def native_scalar(value, dtype):
     return ctype(value.item() if hasattr(value, "item") else value)
 
 
+_RAW_STREAM_GETTERS = {
+    "npu": ("torch_npu._C", "_npu_getCurrentRawStream"),
+    "cuda": ("torch._C", "_cuda_getCurrentRawStream"),
+}
+
+
+def _raw_stream_getter(module):
+    """Return the C-level current-stream reader for a torch device module.
+
+    ``torch.<module>.current_stream(device)`` rebuilds a Python ``Stream``
+    object and re-resolves the device type on every call, which dominates the
+    launch cost of short kernels.  The raw reader returns the same handle the
+    runtime would produce, without the object churn.
+    """
+
+    entry = _RAW_STREAM_GETTERS.get(module)
+
+    if entry is None:
+        return None
+
+    namespace, attribute = entry
+
+    try:
+        target = __import__(namespace.split(".")[0])
+    except Exception:  # noqa: BLE001 - optional accelerator package
+        return None
+
+    for part in namespace.split(".")[1:]:
+        target = getattr(target, part, None)
+
+        if target is None:
+            return None
+
+    return getattr(target, attribute, None)
+
+
 def native_wrapper(function, abi, tensor_specs, *, device_types, module, stream_attr):
     """Cache numeric FFI arguments behind weak ownership and full value guards."""
     from ninetoothed.compiler.runtime import (
@@ -227,8 +263,20 @@ def native_wrapper(function, abi, tensor_specs, *, device_types, module, stream_
         if runtime is None:
             raise RuntimeError(f"The native backend requires torch.{module}.")
 
+        raw_stream = _raw_stream_getter(module)
+        device_index = getattr(device, "index", None)
+
+        def stream_handle():
+            if raw_stream is not None and device_index is not None:
+                try:
+                    return raw_stream(device_index)
+                except Exception:  # noqa: BLE001 - fall back to the Python reader
+                    pass
+
+            return getattr(runtime.current_stream(device), stream_attr)
+
         def launch():
-            stream = getattr(runtime.current_stream(device), stream_attr)
+            stream = stream_handle()
             result = function(*bound, ctypes.c_void_p(stream))
 
             if result != 0:
@@ -254,6 +302,84 @@ def native_wrapper(function, abi, tensor_specs, *, device_types, module, stream_
         # must retain identity/storage guards; only invocation plans that
         # read tensors from the current call may relax those guards.
         invoke.requires_values = True
+        # ``bound`` already holds the FFI arguments, so the caller does not
+        # need to rebind the call values on every launch.
+        invoke.captures_values = True
+        # Fastest path: once the guards have been verified for identical
+        # argument objects, the launch can be issued directly.
+        invoke.direct_invoke = launch if not abi.outputs else None
+
+        # Fresh output allocations keep the static metadata but change the
+        # device address, so a repeated call only has to recompute the pointers.
+        # ``_call_sources`` maps each kernel argument to its positional slot.
+        positions = None
+        outputs = ()
+
+        if _call_sources is not None:
+            positions = []
+            sources = {}
+
+            for index, (binding, source) in enumerate(
+                zip(abi.kernel_args, _call_sources)
+            ):
+                sources.setdefault(binding.source, source)
+
+                if binding.kind not in {"tensor", "jagged_values", "jagged_offsets"}:
+                    continue
+
+                if source is None or source[0] != "positional":
+                    positions = None
+
+                    break
+
+                positions.append((index, source[1]))
+
+            if positions is not None:
+                for name in abi.outputs:
+                    source = sources.get(name)
+
+                    if source is None or source[0] != "positional":
+                        positions = None
+
+                        break
+
+                    outputs = (*outputs, source[1])
+
+        if positions is not None:
+            base = tuple(bound)
+            slots = tuple(positions)
+
+            def issue(ffi_args):
+                result = function(*ffi_args)
+
+                if result != 0:
+                    raise KernelLaunchError(result)
+
+                return None
+
+            def rebind(args):
+                ffi_args = list(base)
+
+                for index, position in slots:
+                    ffi_args[index] = ctypes.c_void_p(args[position].data_ptr())
+
+                ffi_args.append(ctypes.c_void_p(stream_handle()))
+                current_device = getattr(runtime, "current_device", None)
+
+                if (
+                    current_device is not None
+                    and device_index is not None
+                    and current_device() != device_index
+                ):
+                    with runtime.device(device):
+                        issue(ffi_args)
+                else:
+                    issue(ffi_args)
+
+                return args[output_slots[0]] if output_slots else None
+
+            output_slots = tuple(outputs)
+            invoke.rebind = rebind
 
         return invoke
 
