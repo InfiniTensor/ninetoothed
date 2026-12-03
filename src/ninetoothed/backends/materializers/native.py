@@ -250,7 +250,10 @@ def native_wrapper(function, abi, tensor_specs, *, device_types, module, stream_
 
             return launch()
 
-        invoke.requires_values = False
+        # This closure captures concrete pointer values in ``bound``.  It
+        # must retain identity/storage guards; only invocation plans that
+        # read tensors from the current call may relax those guards.
+        invoke.requires_values = True
 
         return invoke
 

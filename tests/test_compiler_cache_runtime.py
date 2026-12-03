@@ -6,6 +6,7 @@ import torch
 
 from ninetoothed.backends.core import Artifact, BuiltArtifact, Target
 from ninetoothed.backends.materializers.cuda import _cuda_wrapper
+from ninetoothed.backends.materializers.native import native_wrapper
 from ninetoothed.compiler.cache import (
     compilation_cache_key,
     stable_digest,
@@ -17,7 +18,7 @@ from ninetoothed.compiler.runtime import (
     _runtime_wrapper,
     load_built_artifact,
 )
-from ninetoothed.ir import LaunchABI, TensorSpec
+from ninetoothed.ir import LaunchABI, LaunchBinding, TensorSpec
 from ninetoothed.targets import validate_artifact_materialization
 
 
@@ -30,6 +31,31 @@ class _Tensor:
 
 def _abi():
     return LaunchABI(public_args=("x", "out"), outputs=("out",))
+
+
+def test_native_prepared_launch_uses_new_output_pointer(monkeypatch):
+    runtime = SimpleNamespace(current_stream=lambda device: SimpleNamespace(ptr=0))
+    monkeypatch.setattr(torch, "_test_native_runtime", runtime, raising=False)
+    abi = LaunchABI(
+        public_args=("x", "out"), outputs=("out",),
+        kernel_args=tuple(LaunchBinding(name=name, source=name, kind="tensor") for name in ("x", "out")),
+    )
+    specs = tuple(TensorSpec(name=name, ndim=1, shape=("8",), dtype="float32") for name in ("x", "out"))
+    calls = []
+
+    def launch(x, out, stream):
+        calls.append((x.value, out.value))
+        return 0
+
+    wrapped = native_wrapper(launch, abi, specs, device_types=("cpu",),
+                             module="_test_native_runtime", stream_attr="ptr")
+    x, out1, out2 = (torch.empty(8) for _ in range(3))
+    wrapped(x, out1)
+    wrapped(x, out2)
+    wrapped(x, out1)
+    assert calls == [(x.data_ptr(), out1.data_ptr()),
+                     (x.data_ptr(), out2.data_ptr()),
+                     (x.data_ptr(), out1.data_ptr())]
 
 
 def _specs():
