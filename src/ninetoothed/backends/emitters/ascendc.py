@@ -16,6 +16,7 @@ from ninetoothed.backends.emitters.c_types import (
     render_int32_cast_support,
 )
 from ninetoothed.backends.emitters.expressions import c_integer_expr
+from ninetoothed.backends.emitters.memory_guard import dense_staging_memory_guard
 from ninetoothed.backends.emitters.task_launch import allocate_private_symbol
 from ninetoothed.ir import Kernel, ssa
 
@@ -369,6 +370,23 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
         if any(value != dtype for value in (*inputs.values(), *scalar_params.values())):
             return None
 
+        # Bulk DMA requires dense, disjoint storage and identical logical
+        # domains; otherwise retain the general scalar access maps.
+        output_info = tensor_infos[target]
+        output_shape = output_info.source_shape or output_info.shape
+        shape_guards = []
+        for name in inputs:
+            input_info = tensor_infos[name]
+            input_shape = input_info.source_shape or input_info.shape
+            if len(input_shape) != len(output_shape):
+                return None
+            shape_guards.extend(
+                f"(({a}) == ({b}))" for a, b in zip(input_shape, output_shape)
+            )
+        layout_guard = dense_staging_memory_guard(context, tuple(inputs), (target,))
+        if shape_guards:
+            layout_guard += " && " + " && ".join(shape_guards)
+
         type_name = _ascendc_type(dtype)
         tile = 1024
         value_bytes = tile * 4
@@ -671,7 +689,7 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
 const int64_t nt_chunk = (({total}) + nt_block_total - 1) / nt_block_total;
 const int64_t nt_begin = (int64_t)GetBlockIdx() * nt_chunk;
 const int64_t nt_end = nt_begin + nt_chunk < ({total}) ? nt_begin + nt_chunk : ({total});
-if (nt_chunk % {tile} == 0 && ({total}) % {tile} == 0) {{
+if (({layout_guard}) && nt_chunk % {tile} == 0 && ({total}) % {tile} == 0) {{
     AscendC::TPipe pipe;
 {input_decls}
 {out_decls}

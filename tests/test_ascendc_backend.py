@@ -286,6 +286,24 @@ def test_ascendc_vector_tail_and_scalar_left_on_npu():
         torch.testing.assert_close(out, torch.where(x > 0.5, x, 0), rtol=0, atol=0)
 
 
+def test_ascendc_vector_strided_input_on_npu():
+    import torch
+
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("NPU device required")
+    kernel = nt.make(
+        _arrangement, _increment,
+        (nt.Tensor(1, dtype=nt.float32),) * 2,
+        backend="ascendc", max_num_configs=1,
+    )
+    x = torch.arange(2 * 1048576, device="npu", dtype=torch.float32)[::2]
+    out = torch.empty(2 * 1048576, device="npu", dtype=torch.float32)[::2]
+    kernel(x, out)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out, x + 1, rtol=0, atol=0)
+
+
 def test_ascendc_jit_aot_reload_and_numerics(tmp_path):
     import torch
 
