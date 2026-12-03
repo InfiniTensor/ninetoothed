@@ -476,6 +476,11 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
             input_shape = input_info.source_shape or input_info.shape
             if len(input_shape) != len(output_shape):
                 return None
+            if any(
+                str(a).isdecimal() and str(b).isdecimal() and int(a) != int(b)
+                for a, b in zip(input_shape, output_shape)
+            ):
+                return None
             shape_guards.extend(
                 f"(({a}) == ({b}))" for a, b in zip(input_shape, output_shape)
             )
@@ -1487,11 +1492,13 @@ SCALAR_BODY_PLACEHOLDER
         # still clobber one another across AIVs.  For a proven flat row-major
         # output, partition on 32-element boundaries; serialize if the runtime
         # storage is not dense, disjoint and aligned.
+        scalar_grid_tile = 4096
         if len(context.outputs) == 1:
             output = context.outputs[0]
             info = context.tensors[output]
             strides = info.source_strides or (info.attrs or {}).get("source_strides", ())
             if (info.ndim == 1 and len(strides) == 1) or _is_flat_row_major_output(context, info):
+                scalar_grid_tile = 32
                 storage_guard = dense_staging_memory_guard(context, context.variables, context.outputs)
                 safe = f"(({storage_guard}) && ((uintptr_t){output} % 32ULL) == 0)"
                 fallback = (
@@ -1602,7 +1609,7 @@ SCALAR_BODY_PLACEHOLDER
             f"(GM_ADDR)(uintptr_t){name}" if name in gm else name for name in names
         ]
         kernel_name = context.kernel.kernel_name
-        grid_tile = context.scheduled_metadata.get("ascendc_vector_tile", 4096)
+        grid_tile = context.scheduled_metadata.get("ascendc_vector_tile", scalar_grid_tile)
         grid_cap = os.environ.get("NINETOOTHED_ASCENDC_BLOCKS", "48")
         cube = bool(context.scheduled_metadata.get("ascendc_cube"))
         kernel_type_line = (

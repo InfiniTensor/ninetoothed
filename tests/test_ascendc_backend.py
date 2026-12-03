@@ -32,6 +32,26 @@ def _copy(x, out):
     out = x  # noqa: F841
 
 
+def _repeat_last_axis(x, out):
+    expanded = x.unsqueeze(3).expand((-1, -1, -1, 2)).flatten(start_dim=2)
+    return expanded.flatten().tile((256,)), out.flatten().tile((256,))
+
+
+def test_ascendc_expanded_input_uses_scalar_launch_granularity():
+    source = lower(
+        _repeat_last_axis,
+        _copy,
+        (
+            nt.Tensor(shape=(4, 8, 128), dtype=nt.float16),
+            nt.Tensor(shape=(4, 8, 256), dtype=nt.float16),
+        ),
+        backend="ascendc",
+    ).primary_source
+
+    assert "AscendC::Copy(" not in source
+    assert "int64_t nt_blocks = (((32) * (256)) + 32 - 1) / 32;" in source
+
+
 def _scalar_arrangement(x, out, scale):
     return x.tile((128,)), out.tile((128,)), scale
 
