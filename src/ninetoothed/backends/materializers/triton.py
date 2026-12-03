@@ -573,13 +573,14 @@ def _tuned_runtime_launch(
                 kwargs,
             )
 
-        cached = prepared_calls.pop(identity, None)
+        cached = prepared_calls.get(identity)
 
         if cached is not None and cached[2].matches(
             args,
             kwargs,
             identity_verified=True,
         ):
+            prepared_calls.pop(identity)
             prepared_calls[identity] = cached
             activate(identity, cached)
 
@@ -631,12 +632,9 @@ def _tuned_runtime_launch(
                     args,
                     kwargs,
                 )
-                remember_best_effort(
-                    identity,
-                    selection_key,
-                    selected,
-                    prepared,
-                )
+                # The conservative alias fallback is independent of tuning.
+                # Its static signature can coincide with a disjoint call's,
+                # so leave the existing prepared winner in the cache.
 
             record(selected)
 
