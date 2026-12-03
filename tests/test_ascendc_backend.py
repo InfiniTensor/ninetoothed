@@ -14,6 +14,7 @@ from tests._native_backend_cases import (
     _entropy,
     _loop_arrangement,
     _loop_matmul,
+    _maximum,
     _row_arrangement,
     check_native_baseline,
 )
@@ -21,6 +22,10 @@ from tests._native_backend_cases import (
 
 def _increment(x, out):
     out = x + 1  # noqa: F841
+
+
+def _row_sum(x, out):
+    out = ntl.sum(x, axis=1)  # noqa: F841
 
 
 def _copy(x, out):
@@ -139,7 +144,8 @@ def test_ascendc_source_and_launch_contract():
     assert "GetBlockNum()" in source
     assert "nt_chunk" in source
     assert "launch_ascendc_baseline" in source
-    assert "<<<64, nullptr," in source
+    assert "<<<(uint32_t)nt_blocks, nullptr," in source
+    assert "if (nt_blocks < 1)" in source
     # Scalar GM accesses are direct pointer reads/writes.  The previous
     # per-element DataCopyPad + flag synchronization was ~19x slower on 910B.
     assert "return base[index];" in source
@@ -211,12 +217,12 @@ def test_ascendc_flat_elementwise_vector_lowering():
     assert "AscendC::GlobalTensor<float>" in source
     assert "AscendC::DataCopy(" in source
     assert "AscendC::Adds(" in source
-    assert "AscendC::TQue<AscendC::TPosition::VECIN, 1>" in source
-    assert "AscendC::TQue<AscendC::TPosition::VECOUT, 1>" in source
-    # Double buffering is enabled through InitBuffer's count, not the depth.
+    assert "AscendC::TQue<AscendC::TPosition::VECIN, 2>" in source
+    assert "AscendC::TQue<AscendC::TPosition::VECOUT, 2>" in source
+    assert "if (nt_next < nt_end)" in source
     assert ", 2, 4096 * sizeof(float)" in source
     # The champion FP32 Add tile is 4096 elements.
-    assert "nt_chunk % 4096 == 0" in source
+    assert "* 4096 - 1) / (nt_block_total * 4096)) * 4096" in source
     # A partial final block must use scalar fallback, not skip its tail.
     assert "% 4096 == 0 || nt_end" not in source
     # Scalar GM access remains available as the tail/unsupported fallback.
@@ -298,6 +304,27 @@ def test_ascendc_vector_ub_budget_includes_queues():
     queues = re.findall(r"pipe.InitBuffer\(nt_qe_\w+, 2, (\d+) \* sizeof\(float\)\)", source)
     assert len(queues) == 3
     assert arena + sum(2 * int(tile) * 4 for tile in queues) <= 176 * 1024
+
+
+@pytest.mark.parametrize("application,result_lanes", [(_maximum, 2), (_row_sum, 1)])
+@pytest.mark.parametrize("width", [32, 1024, 8192])
+def test_ascendc_row_reduce_respects_ub_and_repeat_limits(application, result_lanes, width):
+    import re
+
+    source = lower(
+        _row_arrangement,
+        application,
+        (nt.Tensor(shape=(513, width), dtype=nt.float32), nt.Tensor(shape=(513,), dtype=nt.float32)),
+        backend="ascendc",
+    ).primary_source
+    queued_elements = int(re.search(r"InitBuffer\(nt_qe_row, 2, (\d+) \* sizeof\(float\)\)", source)[1])
+    result_bytes = int(re.search(r"InitBuffer\(nt_reduce_buf, (\d+)\)", source)[1])
+    assert 8 * queued_elements + result_bytes <= 176 * 1024
+    repeats = queued_elements // width * max(1, width // 64)
+    assert repeats <= 255
+    assert result_bytes >= 4 * repeats * result_lanes
+    assert (f"nt_part.GetValue(nt_i * {result_lanes})" if width == 32 else
+            f"nt_k * {result_lanes})") in source
 
 
 def test_ascendc_scalar_tiles_identify_complete_rows():

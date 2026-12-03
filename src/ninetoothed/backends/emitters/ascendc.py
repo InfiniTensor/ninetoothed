@@ -468,7 +468,9 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
         # domains; otherwise retain the general scalar access maps.
         output_info = tensor_infos[target]
         output_shape = output_info.source_shape or output_info.shape
-        shape_guards = []
+        # A padded DSL tile domain can be larger than its backing allocation.
+        # Unlike the scalar access maps, bulk DMA does not mask that padding.
+        shape_guards = [f"(({total}) == ({common.product(output_shape)}))"]
         for name in inputs:
             input_info = tensor_infos[name]
             input_shape = input_info.source_shape or input_info.shape
@@ -478,6 +480,9 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
                 f"(({a}) == ({b}))" for a, b in zip(input_shape, output_shape)
             )
         layout_guard = dense_staging_memory_guard(context, tuple(inputs), (target,))
+        shape_guards.extend(
+            f"(((uintptr_t){gm[name]} % 32ULL) == 0)" for name in (*inputs, target)
+        )
         if shape_guards:
             layout_guard += " && " + " && ".join(shape_guards)
 
@@ -1188,8 +1193,8 @@ SCALAR_BODY_PLACEHOLDER
         ``WholeReduceMax``/``Sum``/``Min`` over it.  Two hardware details, both
         established empirically on 910B2, drive the emission below:
 
-        * ``WholeReduce*`` defaults to ``ReduceOrder::ORDER_VALUE_INDEX``, so it
-          writes (value, index) pairs; the value of repeat i sits at 2 * i.
+        * ``WholeReduceMax/Min`` write (value, index) pairs by default.
+          ``WholeReduceSum`` writes one value per repeat.
         * ``srcRepStride`` counts 32-byte blocks (8 fp32 lanes), so a repeat
           advances by ``stride * 8`` elements.
 
@@ -1239,6 +1244,19 @@ SCALAR_BODY_PLACEHOLDER
         if len(input_shape) != 2 or len(output_shape) != 1:
             return None
 
+        attrs = tensor_infos[source].attrs or {}
+        app_shape = tuple(map(str, attrs.get("application_shape", ())))
+        templates = attrs.get("access_templates", ())
+        if (
+            len(app_shape) != 2
+            or app_shape[0] != "1"
+            or tuple(attrs.get("layout_operations", ())) != ("tile",)
+            or attrs.get("custom_tiling")
+            or len(templates) != 1
+            or not _is_flat_row_major_output(context, tensor_infos[target])
+        ):
+            return None
+
         rows, width = (str(value) for value in input_shape)
 
         if not width.isdecimal() or rows != str(output_shape[0]):
@@ -1252,37 +1270,62 @@ SCALAR_BODY_PLACEHOLDER
         if width > 64 and width % 64:
             return None
 
+        offsets = templates[0].get("offsets", ())
+        if len(offsets) != 2:
+            return None
+        import sympy
+
+        row, row_lane, column = sympy.symbols("outer_index value_0 value_1", integer=True)
+        symbols = {str(symbol): symbol for symbol in (row, row_lane, column)}
+        try:
+            if any(
+                sympy.simplify(sympy.sympify(str(offset), locals=symbols) - expected) != 0
+                for offset, expected in zip(offsets, (row + row_lane, column))
+            ):
+                return None
+        except (TypeError, ValueError, SyntaxError, sympy.SympifyError):
+            return None
+
         guard = dense_staging_memory_guard(context, (source,), (target,))
 
         if guard == "false":
             return None
 
         lanes = 64
-        batch = max(1, min(128, 65536 // width))
         mask = width if width <= lanes else lanes
         per_row = 1 if width <= lanes else width // lanes
         src_stride = width // 8 if width <= lanes else 8
         fn = _VECTOR_REDUCE[reduce_op.opcode]
+        result_lanes = 1 if reduce_op.opcode == "reduce.sum" else 2
+        result_per_row = per_row * result_lanes
+        # Two input buffers and one 32-byte-aligned result buffer share UB.
+        # The repeat count applies to all row fragments, not just row count.
+        ub_budget = 176 * 1024
+        bytes_per_row = (2 * width + result_per_row) * 4
+        batch = min(128, 255 // per_row, (ub_budget - 31) // bytes_per_row)
+        if batch < 1:
+            return None
+        result_bytes = ((batch * result_per_row * 4 + 31) // 32) * 32
 
         if reduce_op.opcode == "reduce.max":
-            step = "nt_acc = nt_v > nt_acc ? nt_v : nt_acc;"
+            step = "nt_acc = ::_nt_reduce_max(nt_acc, nt_v);"
         elif reduce_op.opcode == "reduce.min":
-            step = "nt_acc = nt_v < nt_acc ? nt_v : nt_acc;"
+            step = "nt_acc = ::_nt_reduce_min(nt_acc, nt_v);"
         else:
             step = "nt_acc = nt_acc + nt_v;"
 
         if per_row == 1:
             store_rows = (
                 "        for (int64_t nt_i = 0; nt_i < nt_n; ++nt_i) {\n"
-                "            nt_go.SetValue(nt_batch + nt_i, nt_part.GetValue(nt_i * 2));\n"
+                f"            nt_go.SetValue(nt_batch + nt_i, nt_part.GetValue(nt_i * {result_lanes}));\n"
                 "        }"
             )
         else:
             store_rows = (
                 "        for (int64_t nt_i = 0; nt_i < nt_n; ++nt_i) {\n"
-                f"            float nt_acc = nt_part.GetValue(nt_i * {per_row * 2});\n"
+                f"            float nt_acc = nt_part.GetValue(nt_i * {result_per_row});\n"
                 f"            for (int32_t nt_k = 1; nt_k < {per_row}; ++nt_k) {{\n"
-                f"                const float nt_v = nt_part.GetValue((nt_i * {per_row} + nt_k) * 2);\n"
+                f"                const float nt_v = nt_part.GetValue(nt_i * {result_per_row} + nt_k * {result_lanes});\n"
                 f"                {step}\n"
                 "            }\n"
                 "            nt_go.SetValue(nt_batch + nt_i, nt_acc);\n"
@@ -1296,12 +1339,14 @@ const int64_t nt_units = (({total}) + 31) / 32;
 const int64_t nt_chunk = ((nt_units + nt_block_total - 1) / nt_block_total) * 32;
 const int64_t nt_begin = (int64_t)GetBlockIdx() * nt_chunk;
 const int64_t nt_end = nt_begin + nt_chunk < ({total}) ? nt_begin + nt_chunk : ({total});
-if ({guard}) {{
+if (({guard}) && ({total}) == ({rows}) && ({app_shape[1]}) == {width}
+    && ((uintptr_t){gm[source]} % 32ULL) == 0
+    && ((uintptr_t){gm[target]} % 32ULL) == 0) {{
     AscendC::TPipe pipe;
     AscendC::TQue<AscendC::TPosition::VECIN, 2> nt_qe_row;
     pipe.InitBuffer(nt_qe_row, 2, {batch * width} * sizeof(float));
     AscendC::TBuf<AscendC::TPosition::VECCALC> nt_reduce_buf;
-    pipe.InitBuffer(nt_reduce_buf, {max(batch * per_row * 2, 8)} * sizeof(float));
+    pipe.InitBuffer(nt_reduce_buf, {result_bytes});
     AscendC::GlobalTensor<float> nt_gx;
     nt_gx.SetGlobalBuffer((__gm__ float*)({gm[source]}), ({total}) * {width});
     AscendC::GlobalTensor<float> nt_go;
