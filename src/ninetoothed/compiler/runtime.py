@@ -7,7 +7,6 @@ import shutil
 import struct
 import sys
 import tempfile
-import threading
 import weakref
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -1050,7 +1049,9 @@ def _fast_meta_signature(args):
         shape = getattr(value, "shape", None)
 
         if shape is None or not hasattr(value, "dtype"):
-            parts.append(value)
+            if not _is_cacheable_runtime_literal(value):
+                return None
+            parts.append((type(value), _runtime_literal_key(value)))
             continue
 
         stride = getattr(value, "stride", None)
@@ -1058,6 +1059,7 @@ def _fast_meta_signature(args):
         try:
             parts.append(
                 (
+                    type(value),
                     tuple(shape),
                     tuple(stride()) if callable(stride) else None,
                     value.dtype,
@@ -1070,7 +1072,6 @@ def _fast_meta_signature(args):
     return tuple(parts)
 
 
-_CALL_SIGNATURE_HINT = threading.local()
 _FAST_DEBUG = bool(os.environ.get("NINETOOTHED_FAST_DEBUG"))
 
 
@@ -1112,16 +1113,6 @@ def _fast_call_signature(args):
     pointer, strides, dtype, device) plus the literal value of scalar arguments.
     """
 
-    hint = getattr(_CALL_SIGNATURE_HINT, "entry", None)
-
-    if hint is not None:
-        objects, signature = hint
-
-        if len(args) == len(objects) and all(
-            current is previous for current, previous in zip(args, objects)
-        ):
-            return signature
-
     parts = []
 
     for value in args:
@@ -1146,10 +1137,7 @@ def _fast_call_signature(args):
         except Exception:  # noqa: BLE001 - unknown stand-ins bypass the fast path
             return None
 
-    signature = tuple(parts)
-    _CALL_SIGNATURE_HINT.entry = (tuple(args), signature)
-
-    return signature
+    return tuple(parts)
 
 
 def _two_tensor_call_identity(call_key):
@@ -1224,7 +1212,6 @@ def _verified_runtime_launch(launch):
     prepared_calls = {}
     repeat = {
         "objects": None,
-        "signature": None,
         "prepared": None,
         "meta": None,
         "rebind": None,
@@ -1269,9 +1256,7 @@ def _verified_runtime_launch(launch):
 
             return
 
-        signature = _fast_call_signature(args)
-
-        if signature is None:
+        if not prepared.cacheable:
             repeat["objects"] = None
             repeat["prepared"] = None
             repeat["meta"] = None
@@ -1280,17 +1265,19 @@ def _verified_runtime_launch(launch):
             return
 
         repeat["objects"] = _repeat_objects(args)
-        repeat["signature"] = signature
         repeat["prepared"] = prepared
         # Freshly allocated tensors (a new output every call) keep the same
         # static metadata but a new device address.  When the invocation plan
         # can rebind pointers, such calls reuse the prepared launch as well.
         repeat["meta"] = _fast_meta_signature(args)
-        repeat["rebind"] = getattr(
-            prepared.invocation_plan,
-            "rebind",
-            None,
-        )
+        repeat["rebind"] = None
+        if (
+            repeat["meta"] is not None
+            and prepared.binding_plan is not None
+            and not prepared.binding_plan.jagged_owners
+            and all(contract.scalar_value is None for contract in prepared.guard.positional)
+        ):
+            repeat["rebind"] = getattr(prepared.invocation_plan, "rebind", None)
 
     def verified(*args, **kwargs):
         prepared = repeat["prepared"]
@@ -1307,16 +1294,10 @@ def _verified_runtime_launch(launch):
             )
 
         if not kwargs and prepared is not None:
-            if _repeat_objects_match(args, repeat["objects"]):
-                signature = _fast_call_signature(args)
-
-                if signature is not None and signature == repeat["signature"]:
-                    direct = getattr(prepared.invocation_plan, "direct_invoke", None)
-
-                    if direct is not None:
-                        return direct()
-
-                    return prepared.invoker(prepared, args, kwargs)
+            if _repeat_objects_match(args, repeat["objects"]) and prepared.matches(
+                args, kwargs, identity_verified=True
+            ):
+                return prepared.invoker(prepared, args, kwargs)
 
         if not kwargs and repeat["rebind"] is not None:
             # Same static metadata, new device addresses: only the pointers

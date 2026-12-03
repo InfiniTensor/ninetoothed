@@ -53,9 +53,14 @@ def test_native_prepared_launch_uses_new_output_pointer(monkeypatch):
     wrapped(x, out1)
     wrapped(x, out2)
     wrapped(x, out1)
-    assert calls == [(x.data_ptr(), out1.data_ptr()),
+    original_pointer = out1.data_ptr()
+    new_storage = torch.empty_like(out1)
+    out1.set_(new_storage)
+    wrapped(x, out1)
+    assert calls == [(x.data_ptr(), original_pointer),
                      (x.data_ptr(), out2.data_ptr()),
-                     (x.data_ptr(), out1.data_ptr())]
+                     (x.data_ptr(), original_pointer),
+                     (x.data_ptr(), new_storage.data_ptr())]
 
 
 def _specs():

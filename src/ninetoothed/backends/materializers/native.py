@@ -305,10 +305,6 @@ def native_wrapper(function, abi, tensor_specs, *, device_types, module, stream_
         # ``bound`` already holds the FFI arguments, so the caller does not
         # need to rebind the call values on every launch.
         invoke.captures_values = True
-        # Fastest path: once the guards have been verified for identical
-        # argument objects, the launch can be issued directly.
-        invoke.direct_invoke = launch if not abi.outputs else None
-
         # Fresh output allocations keep the static metadata but change the
         # device address, so a repeated call only has to recompute the pointers.
         # ``_call_sources`` maps each kernel argument to its positional slot.
@@ -350,7 +346,7 @@ def native_wrapper(function, abi, tensor_specs, *, device_types, module, stream_
             slots = tuple(positions)
 
             def issue(ffi_args):
-                result = function(*ffi_args)
+                result = function(*ffi_args, ctypes.c_void_p(stream_handle()))
 
                 if result != 0:
                     raise KernelLaunchError(result)
@@ -363,7 +359,6 @@ def native_wrapper(function, abi, tensor_specs, *, device_types, module, stream_
                 for index, position in slots:
                     ffi_args[index] = ctypes.c_void_p(args[position].data_ptr())
 
-                ffi_args.append(ctypes.c_void_p(stream_handle()))
                 current_device = getattr(runtime, "current_device", None)
 
                 if (
