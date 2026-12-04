@@ -2,6 +2,7 @@
 
 import keyword
 import math
+import os
 import re
 from dataclasses import dataclass, replace
 from typing import Any
@@ -90,6 +91,7 @@ class TritonTarget(EmitterTarget):
     language: str = "python/triton"
     suffix: str = "triton.py"
     source_route: str = "ssa-unified-triton-emitter"
+    hoist_broadcast_reciprocal: bool = True
     vector_value_semantics: bool = True
     max_vector_numel: int | None = 1 << 20
 
@@ -306,14 +308,14 @@ class TritonTarget(EmitterTarget):
         functions = {
             "transpose": "tl.trans",
             "abs": "tl.abs",
-            "acos": "tl.acos",
-            "asin": "tl.asin",
-            "atan": "tl.atan",
-            "atan2": "tl.atan2",
-            "_atan2_approx": "tl.atan2",
+            "acos": "libdevice.acos",
+            "asin": "libdevice.asin",
+            "atan": "libdevice.atan",
+            "atan2": "libdevice.atan2",
+            "_atan2_approx": "libdevice.atan2",
             "ceil": "tl.ceil",
             "cos": "tl.cos",
-            "cosh": "tl.cosh",
+            "cosh": "libdevice.cosh",
             "erf": "tl.erf",
             "exp": "tl.exp",
             "exp2": "tl.exp2",
@@ -330,9 +332,9 @@ class TritonTarget(EmitterTarget):
             "rand": "tl.rand",
             "rsqrt": "tl.rsqrt",
             "sin": "tl.sin",
-            "sinh": "tl.sinh",
+            "sinh": "libdevice.sinh",
             "sqrt": "tl.sqrt",
-            "tan": "tl.tan",
+            "tan": "libdevice.tan",
             "tanh": "libdevice.tanh",
         }
 
@@ -622,13 +624,28 @@ class TritonTarget(EmitterTarget):
         grid_limit = target_metadata.get("triton_grid_limit")
         ssa_program = getattr(kernel, "ssa", None)
         schedule = dict(getattr(ssa_program, "metadata", {}).get("schedule", {}))
-        default_block = (
-            1024
-            if schedule.get("granularity") == "elementwise-grid"
-            and _simple_flat_elementwise_kernel(kernel)
-            else 256
-        )
+        elementwise_grid = schedule.get("granularity") == "elementwise-grid"
+        simple_flat = elementwise_grid and _simple_flat_elementwise_kernel(kernel)
+        default_block = 2048 if simple_flat else 256
         requested_block = kernel.compiler_options.get("block_size")
+
+        if requested_block is None:
+            requested_block = os.environ.get("NINETOOTHED_TRITON_BLOCK_SIZE")
+
+        block_expr: str | None = None
+
+        if requested_block is None and "triton_block_size" not in target_metadata:
+            if elementwise_grid:
+                # An elementwise program is flat over the tensor, so its block
+                # decides how many elements each CTA owns.  At 256 a CTA spends
+                # most of its time on setup and on re-loading per-channel
+                # parameters: on C500 the same broadcast elementwise kernel runs
+                # in 22.5us at 256 and 9.9us at 1024.  Grow the block with the
+                # tensor, but keep small tensors small so they stay one CTA.
+                block_expr = (
+                    f"max(256, min({2048 if simple_flat else 1024}, "
+                    f"triton.next_power_of_2({context.total})))"
+                )
 
         block_size = int(
             requested_block
@@ -639,13 +656,29 @@ class TritonTarget(EmitterTarget):
         if block_size < 1 or block_size & (block_size - 1):
             raise ValueError("Triton block size must be a positive power of two.")
 
+        block_literal = block_expr if block_expr is not None else str(block_size)
+
         if grid_limit is not None:
             grid_limit = int(grid_limit)
 
             if grid_limit < 1:
                 raise ValueError("Triton grid limit must be positive.")
 
-        runtime_params = set(kernel.metadata.get("runtime_shape_params", ()))
+        # Shape and stride arguments are normally runtime scalars so that one
+        # compiled kernel serves every shape.  Specialising them (Triton
+        # recompiles per distinct value, exactly like any other ``tl.constexpr``
+        # argument) lets the backend constant-fold every bounds check and every
+        # tile-coordinate division, which removes the bulk of the integer work
+        # in permutation/gather kernels.  Opt out with
+        # ``NINETOOTHED_TRITON_CONSTEXPR_SHAPES=0``.
+        specialize_shapes = os.environ.get(
+            "NINETOOTHED_TRITON_CONSTEXPR_SHAPES", "1"
+        ) not in ("0", "false", "False")
+        runtime_params = (
+            set()
+            if specialize_shapes
+            else set(kernel.metadata.get("runtime_shape_params", ()))
+        )
         private_meta = tuple(context.private_meta_parameters)
         dynamic_rows = context.reduction_rows_dynamic
         params = ",\n    ".join(
@@ -679,16 +712,26 @@ class TritonTarget(EmitterTarget):
         )
 
         schedule = kernel.ssa.metadata.get("schedule", {}) if kernel.ssa else {}
-        num_warps_value = kernel.compiler_options.get("num_warps") or schedule.get(
-            "num_warps"
+        explicit_warps = os.environ.get(
+            "NINETOOTHED_TRITON_NUM_WARPS"
+        ) or kernel.compiler_options.get("num_warps")
+        num_warps_value = explicit_warps or schedule.get("num_warps")
+        num_stages_value = os.environ.get("NINETOOTHED_TRITON_NUM_STAGES") or (
+            kernel.compiler_options.get("num_stages") or schedule.get("num_stages")
         )
-        num_stages_value = kernel.compiler_options.get("num_stages") or schedule.get(
-            "num_stages"
+        auto_warps = (
+            _reduction_num_warps(context)
+            if context.vector_program and explicit_warps is None
+            else None
         )
         num_warps = (
-            num_warps_value[0]
-            if isinstance(num_warps_value, tuple)
-            else num_warps_value or 4
+            auto_warps
+            if auto_warps is not None
+            else (
+                num_warps_value[0]
+                if isinstance(num_warps_value, tuple)
+                else num_warps_value or 4
+            )
         )
         num_stages = (
             num_stages_value[0]
@@ -716,7 +759,7 @@ class TritonTarget(EmitterTarget):
             block = f"triton.next_power_of_2({context.total})"
             offsets = "tl.arange(0, BLOCK)"
         else:
-            block = str(block_size)
+            block = block_literal
             offsets = f"{program_id} * BLOCK + tl.arange(0, BLOCK)"
 
         launch_params = ", ".join(
@@ -733,6 +776,7 @@ class TritonTarget(EmitterTarget):
         launch_grid = f"({context.grid_total},)"
         launch_guard = ""
         launch_rows = ""
+        launch_warps = "_ninetoothed_num_warps"
 
         mask = (
             "True"
@@ -764,8 +808,10 @@ class TritonTarget(EmitterTarget):
 
             if dynamic_rows:
                 launch_rows = (
-                    "    nt_reduction_rows = max(1, min(8, 1024 // block))\n"
+                    f"    nt_reduction_rows = {os.environ.get('NINETOOTHED_REDUCTION_ROWS') or 'max(1, min(64, 1024 // block))'}\n"
+                    "    nt_num_warps = max(1, min(4, (block * nt_reduction_rows) // 512))\n"
                 )
+                launch_warps = "nt_num_warps"
                 launch_grid = f"(triton.cdiv({logical_total}, nt_reduction_rows),)"
 
         if uses_grid_stride_loop:
@@ -844,7 +890,7 @@ def launch_{kernel.kernel_name}({launch_params}):
         {kernel_args},
         {private_kernel_args}
         BLOCK=block,
-        num_warps=_ninetoothed_num_warps,
+        num_warps={launch_warps},
         num_stages=_ninetoothed_num_stages,
     )
     return {result}
@@ -860,6 +906,33 @@ def _render_access_expression(expression, replacements) -> str:
         replace_symbols(expression.render(), replacements),
         c_style=False,
     )
+
+
+
+def _reduction_num_warps(context: ModuleRenderContext) -> int:
+    """Choose warps so a short row reduction stays within a small lane group.
+
+    Triton's default of four warps spreads a 32-wide row across warps, which
+    turns every ``reduce<axis=1>`` into a shared-memory reduction.  Packing
+    more rows into one warp keeps the reduction in registers and was about
+    twice as fast for the 32/64-wide rows of this catalog.  The element budget
+    per warp (512) matches the measured sweep on the target device.
+    """
+    width = str(context.total)
+
+    if not width.isdigit():
+        # The launch picks the row count from ``BLOCK`` at run time, keeping
+        # one program at or below 1024 elements; one warp is then enough.
+        return 1
+
+    padded = 1 << max(0, (int(width) - 1).bit_length())
+    rows = context.reduction_rows_per_program
+
+    if rows <= 1 and context.reduction_rows_dynamic:
+        rows = 8
+    rows = max(1, rows)
+
+    return max(1, min(4, (padded * rows) // 512))
 
 
 TARGET = TritonTarget()

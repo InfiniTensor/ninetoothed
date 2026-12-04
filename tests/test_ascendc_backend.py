@@ -2,6 +2,7 @@ import pytest
 
 import ninetoothed as nt
 import ninetoothed.language as ntl
+from ninetoothed.backends.toolchain import ascendc_compile_command
 from ninetoothed.compiler import (
     DEFAULT_COMPILER,
     CompileRequest,
@@ -24,6 +25,16 @@ def _increment(x, out):
     out = x + 1  # noqa: F841
 
 
+def test_ascendc_compile_selects_vector_device_code():
+    kwargs = {"arch": "dav-c220", "ccec": "/opt/cann/bin/ccec"}
+    assert "--cce-aicore-arch=dav-c220-vec" in ascendc_compile_command(
+        "kernel.ascendc", "kernel.so", vector_only=True, **kwargs
+    )
+    assert "--cce-aicore-arch=dav-c220" in ascendc_compile_command(
+        "kernel.ascendc", "kernel.so", **kwargs
+    )
+
+
 def _row_sum(x, out):
     out = ntl.sum(x, axis=1)  # noqa: F841
 
@@ -37,7 +48,7 @@ def _repeat_last_axis(x, out):
     return expanded.flatten().tile((256,)), out.flatten().tile((256,))
 
 
-def test_ascendc_expanded_input_uses_scalar_launch_granularity():
+def test_ascendc_dense_repeated_copy_uses_gather():
     source = lower(
         _repeat_last_axis,
         _copy,
@@ -49,7 +60,31 @@ def test_ascendc_expanded_input_uses_scalar_launch_granularity():
     ).primary_source
 
     assert "AscendC::Copy(" not in source
+    assert "AscendC::Gather(y, x, offsets, 0, tile_size * 2);" in source
     assert "int64_t nt_blocks = (((32) * (256)) + 32 - 1) / 32;" in source
+
+
+def test_ascendc_repeated_copy_on_npu():
+    import torch
+
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("Ascend NPU is required")
+
+    kernel = nt.make(
+        _repeat_last_axis, _copy, (nt.Tensor(3), nt.Tensor(3)), backend="ascendc"
+    )
+    data = torch.randn(4, 8, 128, dtype=torch.float16)
+    data[0, 0, -1] = torch.nan
+    output = torch.empty(4, 8, 256, dtype=data.dtype, device="npu")
+    expected = data.repeat_interleave(2, dim=-1)
+    kernel(data.npu(), output)
+    torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0, equal_nan=True)
+
+    strided = torch.empty(4, 8, 256, dtype=data.dtype, device="npu")[..., ::2]
+    strided.copy_(data)
+    kernel(strided, output)
+    torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0, equal_nan=True)
 
 
 def _scalar_arrangement(x, out, scale):
@@ -70,6 +105,97 @@ def _matrix_arrangement(x, y, out):
 
 def _matmul(x, y, out):
     out = ntl.dot(x, y)  # noqa: F841
+
+
+def _small_addmm_arrangement(bias, left, right, out):
+    destination = out.tile((64, 64))
+    left = left.tile((64, 64)).tile((1, -1)).expand((-1, destination.shape[1]))
+    right = right.tile((64, 64)).tile((-1, 1)).expand((destination.shape[0], -1))
+    left.dtype = left.dtype.squeeze(0)
+    right.dtype = right.dtype.squeeze(1)
+    return bias.tile((64, 64)), left, right, destination
+
+
+def _small_addmm(bias, left, right, out):
+    acc = ntl.zeros(out.shape, dtype=ntl.float32)
+    for i in range(left.shape[0]):
+        acc += ntl.dot(left[i], right[i])
+    out = (bias + acc).to(ntl.float16)  # noqa: F841
+
+
+def _small_addmm_relu(bias, left, right, out):
+    acc = ntl.zeros(out.shape, dtype=ntl.float32)
+    for i in range(left.shape[0]):
+        acc += ntl.dot(left[i], right[i])
+    out = ntl.maximum(bias + acc, 0.0).to(ntl.float16)  # noqa: F841
+
+
+def test_ascendc_small_matmul_uses_full_dense_tiles():
+    shapes = ((16, 64), (16, 32), (32, 64), (16, 64))
+    tensors = tuple(nt.Tensor(shape=shape, dtype=nt.float16) for shape in shapes)
+    source = lower(
+        _small_addmm_arrangement, _small_addmm_relu, tensors, backend="ascendc"
+    ).primary_source
+    assert "constexpr int M = 16, N = 64, K = 32;" in source
+    assert "AscendC::TransDataTo5HD<half>" in source
+    assert "AscendC::Maxs(ub_tile_0, sum, 0.0f, nt_elements);" in source
+    assert "AscendC::WholeReduceSum" in source
+    assert "int64_t nt_blocks = ((1024) + 64 - 1) / 64;" in source
+    assert "first += stride" in source
+    assert "SMALL_MATMUL_FALLBACK" not in source
+
+    nonzero_padding = list(tensors)
+    nonzero_padding[1] = nt.Tensor(shape=shapes[1], dtype=nt.float16, other=1)
+    source = lower(
+        _small_addmm_arrangement, _small_addmm_relu, tuple(nonzero_padding),
+        backend="ascendc",
+    ).primary_source
+    assert "AscendC::TransDataTo5HD<half>" not in source
+
+
+@pytest.mark.parametrize(
+    "shape", [(32, 32, 32), (16, 64, 16), (64, 16, 64), (32, 32, 1), (64, 64, 32)]
+)
+def test_ascendc_small_matmul_numerics_on_npu(shape, monkeypatch):
+    import torch
+
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("NPU device required")
+    if shape == (64, 64, 32):
+        monkeypatch.setenv("NINETOOTHED_ASCENDC_BLOCKS", "4")
+    torch.manual_seed(20261203)
+    m, n, k = shape
+    shapes = ((m, n), (m, k), (k, n), (m, n))
+    tensors = tuple(nt.Tensor(shape=shape, dtype=nt.float16) for shape in shapes)
+    bias, left, right = (
+        torch.randn(size, dtype=torch.float16) * 0.5 for size in shapes[:3]
+    )
+    bias[0, 0] = torch.nan
+    expected = bias.float() + left.float() @ right.float()
+    bias, left, right = (value.npu() for value in (bias, left, right))
+    for application in (_small_addmm, _small_addmm_relu):
+        kernel = nt.make(
+            _small_addmm_arrangement, application, tensors,
+            backend="ascendc", max_num_configs=1,
+        )
+        reference = expected.relu() if application is _small_addmm_relu else expected
+        out = torch.empty_like(bias)
+        kernel(bias, left, right, out)
+        torch.npu.synchronize()
+        torch.testing.assert_close(
+            out.cpu(), reference.half(), atol=0.004, rtol=0.001, equal_nan=True
+        )
+
+        # A strided source must skip the packed transpose and use the SSA fallback.
+        if shape == (32, 32, 32):
+            strided = torch.empty((k, n * 2), dtype=right.dtype, device=right.device)[:, ::2]
+            strided.copy_(right)
+            kernel(bias, left, strided, out)
+            torch.npu.synchronize()
+            torch.testing.assert_close(
+                out.cpu(), reference.half(), atol=0.004, rtol=0.001, equal_nan=True
+            )
 
 
 def _compare(x, out):
@@ -96,6 +222,45 @@ def _softmax_row_arrangement(x, out):
 def _softmax_row(x, out):
     y = ntl.exp(x - ntl.max(x, axis=1)[:, None])
     out = y / ntl.sum(y, axis=1)[:, None]  # noqa: F841
+
+
+def _safe_softmax_row(x, out):
+    maximum = ntl.max(x, axis=1)[:, None]
+    shifted = ntl.where(maximum == float("-inf"), float("-inf"), x - maximum)
+    numerator = ntl.exp(shifted)
+    denominator = ntl.sum(numerator, axis=1)[:, None]
+    out = numerator / ntl.where(denominator == 0.0, 1.0, denominator)  # noqa: F841
+
+
+def _rms_norm_row(x, out):
+    norm = ntl.rsqrt(ntl.sum(x * x, axis=1) / x.shape[1] + 1.0e-5)
+    out = x * norm[:, None]  # noqa: F841
+
+
+def _affine_row_arrangement(x, scale, out):
+    scale = scale[None, :].expand((x.shape[0], -1))
+    return x.tile((1, -1)), scale.tile((1, -1)), out.tile((1, -1))
+
+
+def _affine_rms_row(x, scale, out):
+    inv = ntl.rsqrt((ntl.sum(x * x, axis=1) / 32.0)[:, None] + 1.0e-5)
+    value = x * inv * scale
+    out = ntl.where(value < 0.0, 0.0 - value, value)  # noqa: F841
+
+
+def test_ascendc_fused_row_graph_preserves_broadcast_and_mask_shapes():
+    tensors = (
+        nt.Tensor(shape=(259, 32), dtype=nt.float32),
+        nt.Tensor(shape=(32,), dtype=nt.float32),
+        nt.Tensor(shape=(259, 32), dtype=nt.float32),
+    )
+    source = lower(
+        _affine_row_arrangement, _affine_rms_row, tensors, backend="ascendc"
+    ).primary_source
+    assert "AscendC::WholeReduceSum" in source
+    assert "AscendC::Brcb" in source
+    assert "AscendC::Sqrt" in source
+    assert "nt_mask_elements = (nt_elements + 63) / 64 * 64" in source
 
 
 def _pool_layout(x, out):
@@ -338,22 +503,183 @@ def test_ascendc_row_reduce_respects_ub_and_repeat_limits(application, result_la
         backend="ascendc",
     ).primary_source
     queued_elements = int(re.search(r"InitBuffer\(nt_qe_row, 2, (\d+) \* sizeof\(float\)\)", source)[1])
-    result_bytes = int(re.search(r"InitBuffer\(nt_reduce_buf, (\d+)\)", source)[1])
+    result_buffer = (r"InitBuffer\(nt_output_queue, 1, (\d+)\)" if width == 32 else
+                     r"InitBuffer\(nt_reduce_buf, (\d+)\)")
+    result_bytes = int(re.search(result_buffer, source)[1])
     assert 8 * queued_elements + result_bytes <= 176 * 1024
     repeats = queued_elements // width * max(1, width // 64)
     assert repeats <= 255
-    assert result_bytes >= 4 * repeats * result_lanes
-    assert (f"nt_part.GetValue(nt_i * {result_lanes})" if width == 32 else
+    assert result_bytes >= 4 * repeats * (1 if width == 32 else result_lanes)
+    assert ("AscendC::DataCopyPad(nt_go[nt_batch], nt_part" if width == 32 else
             f"nt_k * {result_lanes})") in source
 
 
-def test_ascendc_scalar_tiles_identify_complete_rows():
+def _padded_row_arrangement(x, out):
+    return x.tile((1, 256)), out.tile((1,))
+
+
+def _row_all(x, out):
+    out = ntl.min((x != 0.0).to(ntl.float32), axis=1) != 0.0  # noqa: F841
+
+
+def test_ascendc_padded_short_row_max_on_npu():
+    import torch
+
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("Ascend NPU is required")
+
+    data = -torch.rand((513, 32)) - 1
+    data[8, 3] = torch.nan
+    data[16, :] = -torch.inf
+    data[-1, -1] = torch.inf
+    actual = torch.empty(513, dtype=torch.float32, device="npu")
+    kernel = nt.make(
+        _padded_row_arrangement, _maximum, (nt.Tensor(2), nt.Tensor(1)),
+        backend="ascendc",
+    )
+    kernel(data.npu(), actual)
+    torch.testing.assert_close(actual.cpu(), torch.amax(data, dim=1), equal_nan=True)
+
+
+def test_ascendc_short_row_all_on_npu():
+    import torch
+
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("Ascend NPU is required")
+
+    data = torch.randn(513, 32) - 0.5
+    data[8, 3] = 0
+    data[16, 7] = torch.nan
+    data[16, 8] = -0.0
+    data[17, 7] = torch.nan
+    data[-1, -1] = -0.0
+    actual = torch.empty(513, dtype=torch.bool, device="npu")
+    kernel = nt.make(
+        _row_arrangement, _row_all, (nt.Tensor(2), nt.Tensor(1)), backend="ascendc"
+    )
+    kernel(data.npu(), actual)
+    torch.testing.assert_close(actual.cpu(), torch.all(data.bool(), dim=1))
+
+    strided = torch.empty(1026, dtype=torch.bool, device="npu")[::2]
+    kernel(data.npu(), strided)
+    torch.testing.assert_close(strided.cpu(), torch.all(data.bool(), dim=1))
+
+
+def _biased_row_dot_arrangement(bias, matrix, vector, out):
+    column = vector[None, :].expand((matrix.shape[0], -1))
+    return bias.tile((1,)), matrix.tile((1, -1)), column.tile((1, -1)), out.tile((1,))
+
+
+def _biased_row_dot(bias, matrix, vector, out):
+    out = bias + ntl.sum(matrix * vector, axis=1)  # noqa: F841
+
+
+def test_ascendc_biased_row_dot_on_npu():
+    import torch
+
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("Ascend NPU is required")
+
+    bias, matrix, vector = torch.randn(264), torch.randn(264, 32), torch.randn(32)
+    actual = torch.empty(264, dtype=torch.float32, device="npu")
+    kernel = nt.make(
+        _biased_row_dot_arrangement, _biased_row_dot,
+        (nt.Tensor(1), nt.Tensor(2), nt.Tensor(1), nt.Tensor(1)), backend="ascendc",
+    )
+    kernel(bias.npu(), matrix.npu(), vector.npu(), actual)
+    torch.testing.assert_close(actual.cpu(), torch.addmv(bias, matrix, vector))
+
+
+@pytest.mark.parametrize("width, rows_per_unit", [(96, 1), (28, 8), (29, 32)])
+def test_ascendc_scalar_tiles_identify_complete_rows(width, rows_per_unit):
     source = lower(
         _softmax_row_arrangement, _softmax_row,
-        tuple(nt.Tensor(shape=(32768, 32), dtype=nt.float32) for _ in range(2)),
+        tuple(nt.Tensor(shape=(2048, width), dtype=nt.float32) for _ in range(2)),
         backend="ascendc",
     ).primary_source
     assert "const bool nt_task_parallel = (((uintptr_t)out % 32ULL) == 0)" in source
+    assert f"int64_t nt_blocks = (((2048) * (1)) + {rows_per_unit} - 1) / {rows_per_unit};" in source
+    assert f"/ (int64_t)GetBlockNum()) * {rows_per_unit};" in source
+
+
+@pytest.mark.parametrize("application", [_softmax_row, _safe_softmax_row])
+def test_ascendc_short_row_softmax_lowers_to_batched_vector_instructions(application):
+    source = lower(
+        _softmax_row_arrangement,
+        application,
+        tuple(nt.Tensor(shape=(259, 32), dtype=nt.float32) for _ in range(2)),
+        backend="ascendc",
+    ).primary_source
+    assert "AscendC::ReduceOrder::ORDER_ONLY_VALUE" in source
+    assert "AscendC::WholeReduceSum(" in source
+    assert source.count("AscendC::Brcb(") == 2
+    clamps_denominator = "AscendC::Maxs(stat, stat, 1.0f, padded)" in source
+    assert clamps_denominator == (application is _safe_softmax_row)
+    assert "nt_task_parallel" in source
+
+
+def test_ascendc_dynamic_rows_align_scalar_worker_boundaries():
+    source = lower(
+        _softmax_row_arrangement,
+        _softmax_row,
+        (nt.Tensor(2, dtype=nt.float32), nt.Tensor(2, dtype=nt.float32)),
+        backend="ascendc",
+    ).primary_source
+    assert "((nt_units + nt_block_total - 1) / nt_block_total) * 32" in source
+
+
+@pytest.mark.parametrize("width", [16, 32, 64])
+def test_ascendc_short_row_softmax_numerics_on_npu(width):
+    import torch
+
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("NPU device required")
+
+    rows = 259
+    data = torch.randn((rows, width))
+    data[0, :] = -torch.inf
+    data[1, 0] = torch.nan
+    data[7, -1] = torch.inf
+    data[-1, 0] = -torch.inf
+
+    for application in (_softmax_row, _safe_softmax_row):
+        kernel = nt.make(
+            _softmax_row_arrangement,
+            application,
+            (nt.Tensor(2, dtype=nt.float32), nt.Tensor(2, dtype=nt.float32)),
+            backend="ascendc",
+            max_num_configs=1,
+        )
+        expected = data.softmax(dim=1)
+        if application is _safe_softmax_row:
+            expected[0, :] = 0
+
+        x = data.to("npu")
+        out = torch.full_like(x, -1.0)
+        kernel(x, out)
+        torch.npu.synchronize()
+        torch.testing.assert_close(out.cpu(), expected, equal_nan=True)
+
+        strided = torch.empty((rows, width * 2), device="npu")[:, ::2]
+        strided.copy_(x)
+        offset_out = torch.empty(rows * width + 1, device="npu")[1:].view_as(x)
+        kernel(strided, offset_out)
+        torch.npu.synchronize()
+        torch.testing.assert_close(offset_out.cpu(), expected, equal_nan=True)
+
+
+def test_ascendc_scalar_tiles_materialize_one_broadcast_reduction():
+    source = lower(
+        _softmax_row_arrangement, _rms_norm_row,
+        tuple(nt.Tensor(shape=(2048, 32), dtype=nt.float32) for _ in range(2)),
+        backend="ascendc",
+    ).primary_source
+    assert "const bool nt_task_parallel = (((uintptr_t)out % 32ULL) == 0)" in source
+    assert "nt_tile_store" in source
 
 
 def test_ascendc_flattened_output_uses_aligned_partition():

@@ -10,6 +10,10 @@ from ninetoothed.backends.core import Target
 from ninetoothed.backends.emitters import ssa as common
 from ninetoothed.backends.emitters.analysis import walk_ops as _walk_ops
 from ninetoothed.backends.emitters.ascendc_math import render_math_support
+from ninetoothed.backends.emitters.ascendc_reindex import render_repeat_copy
+from ninetoothed.backends.emitters.ascendc_row_graph import render_row_dot, render_row_graph
+from ninetoothed.backends.emitters.ascendc_small_matmul import render_small_matmul
+from ninetoothed.backends.emitters.ascendc_softmax import render_short_row_softmax
 from ninetoothed.backends.emitters.base import EmitterTarget, ModuleRenderContext
 from ninetoothed.backends.emitters.c_types import (
     CScalarArithmeticMixin,
@@ -64,6 +68,47 @@ def _is_flat_row_major_output(context, info):
     return True
 
 
+def _row_truth_reduction(operations):
+    """Recognize min(float(x != 0), axis=1) != 0."""
+    if len(operations) < 4 or len(operations) > 8 or operations[-1].opcode != "mem.store":
+        return None
+    pure_opcodes = {"arith.constant", "cmp.ne", "dtype.constant", "reduce.min",
+                    "reduce.max", "tensor.cast"}
+    if any(len(op.results) != 1 or op.regions or op.opcode not in pure_opcodes
+           for op in operations[:-1]):
+        return None
+    values = {op.results[0].name: op for op in operations[:-1]}
+
+    def nonzero(comparison):
+        if comparison.opcode != "cmp.ne" or len(comparison.operands) != 2:
+            return None
+        source, zero = comparison.operands
+        literal = values.get(zero)
+        if literal and literal.opcode == "arith.constant" and literal.attrs["value"] == 0:
+            return source
+        return None
+
+    try:
+        result = values[operations[-1].operands[0]]
+        reduction = values[nonzero(result)]
+        if reduction.opcode not in ("reduce.min", "reduce.max") or len(reduction.operands) != 1:
+            return None
+        ref = reduction.operands[0]
+        producer = values.get(ref)
+        if (producer is not None and producer.opcode == "tensor.cast"
+                and _normalize_dtype(producer.results[0].type.dtype) == "float32"):
+            # all(x): reduce.min(float(x != 0)) != 0
+            inner = values.get(producer.operands[0])
+            source = nonzero(inner) if inner is not None else None
+        else:
+            # any(x): reduce.max(x) != 0 -- the reduce reads a float input
+            # directly, with no inner nonzero/cast.
+            source = ref
+    except (IndexError, KeyError):
+        return None
+    return (reduction, source) if source is not None else None
+
+
 # AscendC vector primitives for the flat elementwise lowering.  Counter-mode
 # overloads (dst, src..., count) are used throughout so each call maps to one
 # vector instruction sequence over a UB tile.  Signatures verified against the
@@ -100,6 +145,7 @@ _VECTOR_UNARY = {
     "math.reciprocal": "Reciprocal",
     "math.neg": "Neg",
     "arith.neg": "Neg",
+    "arith.invert": "Not",
 }
 # Composite unary recipes.  Each step is ("unary", Intrinsic) or
 # ("scalar", Intrinsic, literal); the first step reads the source tile and
@@ -349,6 +395,7 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
                 storage=storage,
                 budget=184 * 1024,
                 inline_elementwise=True,
+                materialize_row_reductions=True,
             )
         except ValueError as error:
             context.lowering_plans["scalar_tile_rejection"] = str(error)
@@ -458,7 +505,7 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
 
         dtype = _normalize_dtype(tensor_infos[target].dtype)
 
-        if dtype not in {"float16", "float32"}:
+        if dtype not in {"float16", "float32", "int32"}:
             return None
 
         if any(value != dtype for value in (*inputs.values(), *scalar_params.values())):
@@ -699,7 +746,14 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
 
                 if fn is None:
                     return None
-                lines.append(f"AscendC::{fn}({dst}, {src}, nt_n);")
+                if dtype == "int32" and fn == "Not":
+                    # 32-bit bitwise not must also count 16-bit lanes.
+                    lines.append(
+                        f"AscendC::Not({dst}.ReinterpretCast<uint16_t>(), "
+                        f"{src}.ReinterpretCast<uint16_t>(), nt_n * 2);"
+                    )
+                else:
+                    lines.append(f"AscendC::{fn}({dst}, {src}, nt_n);")
                 continue
 
             if len(refs) != 2:
@@ -719,14 +773,42 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
             elif lhs in constants and op.opcode in _VECTOR_COMMUTATIVE:
                 src, text = rhs, constants[lhs]
 
+            if (dtype == "int32" and src is not None
+                    and op.opcode in {"arith.bitwise_and", "arith.bitwise_or",
+                                      "arith.bitwise_xor"}):
+                # int32 scalar bitwise: the constant slot already holds the
+                # scalar as int32 ([lo, hi] per 32-bit word).  Reinterpreting
+                # it as uint16 keeps the high lane at the scalar's high bits
+                # (0 for small scalars), so And/Or/Xor over 2N lanes is exact.
+                vector_src = operand(src, index)
+                const_name = rhs if rhs in constants else lhs
+                slot = const_slots[const_name]
+                lines.append(
+                    f"AscendC::{fn}({dst}.ReinterpretCast<uint16_t>(), "
+                    f"{vector_src}.ReinterpretCast<uint16_t>(), "
+                    f"nt_s{slot}.ReinterpretCast<uint16_t>(), nt_n * 2);"
+                )
+                continue
+
             if src is not None and scalar_name is not None:
                 vector_src = operand(src, index)
 
                 if vector_src is None:
                     return None
-                lines.append(
-                    f"AscendC::{scalar_name}({dst}, {vector_src}, {text}, nt_n);"
-                )
+                # int32 scalar bitwise has no native 32-bit Ands/Ors lane
+                # count; keep the proven scalar fallback for those graphs.
+                if dtype == "int32" and scalar_name in {"Ands", "Ors"}:
+                    return None
+                if scalar_name == "Subs":
+                    # CANN has no Subs; a scalar-right subtraction is Adds of
+                    # the negated literal.
+                    lines.append(
+                        f"AscendC::Adds({dst}, {vector_src}, -({text}), nt_n);"
+                    )
+                else:
+                    lines.append(
+                        f"AscendC::{scalar_name}({dst}, {vector_src}, {text}, nt_n);"
+                    )
                 continue
 
             a, b = operand(lhs, index), operand(rhs, index)
@@ -734,7 +816,16 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
             if a is None or b is None:
                 return None
             count = "nt_n / 8" if slot_kind.get(result) == "mask" else "nt_n"
-            lines.append(f"AscendC::{fn}({dst}, {a}, {b}, {count});")
+            if dtype == "int32" and fn in {"And", "Or", "Xor"}:
+                # CANN vector And/Or/Xor count 16-bit lanes, so a 32-bit tile
+                # must be reinterpreted as uint16 with twice the element count.
+                lines.append(
+                    f"AscendC::{fn}({dst}.ReinterpretCast<uint16_t>(), "
+                    f"{a}.ReinterpretCast<uint16_t>(), "
+                    f"{b}.ReinterpretCast<uint16_t>(), nt_n * 2);"
+                )
+            else:
+                lines.append(f"AscendC::{fn}({dst}, {a}, {b}, {count});")
 
         copy_only = not lines
 
@@ -742,6 +833,31 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
             # Only a direct pass-through of the single input is a copy; a fill
             # or a computed value must take the compute path below.
             if len(inputs) == 1 and stored == next(iter(inputs)):
+                # A bulk copy is valid only when the input's access template is
+                # the same dense map as the output's.  A permuted/reindexed
+                # input (e.g. channel_shuffle) must fall back to the scalar
+                # access maps, which apply the real index expression.
+                src_attrs = tensor_infos[stored].attrs or {}
+                dst_attrs = tensor_infos[target].attrs or {}
+                src_tpl = src_attrs.get("access_templates", ())
+                dst_tpl = dst_attrs.get("access_templates", ())
+                if (len(src_tpl) != 1 or len(dst_tpl) != 1
+                        or len(src_tpl[0]["offsets"]) != len(dst_tpl[0]["offsets"])):
+                    return None
+                import sympy
+                names = set(re.findall(
+                    r"[A-Za-z_]\w*",
+                    " ".join((*src_tpl[0]["offsets"], *dst_tpl[0]["offsets"])),
+                ))
+                syms = {name: sympy.Symbol(name, integer=True) for name in names}
+                if any(
+                    sympy.simplify(
+                        sympy.sympify(str(a), locals=syms)
+                        - sympy.sympify(str(b), locals=syms)
+                    ) != 0
+                    for a, b in zip(src_tpl[0]["offsets"], dst_tpl[0]["offsets"])
+                ):
+                    return None
                 # VECIN's dequeue synchronizes MTE2 with the vector pipe,
                 # not with MTE3. Route through VECOUT to establish both
                 # dependencies before the input queue buffer is recycled.
@@ -1213,10 +1329,15 @@ SCALAR_BODY_PLACEHOLDER
 
         operations = program.blocks[0].operations
 
-        if len(operations) != 2:
+        truth = _row_truth_reduction(operations)
+        if truth:
+            reduce_op, source = truth
+            store = operations[-1]
+        elif len(operations) == 2:
+            reduce_op, store = operations
+            source = str(reduce_op.operands[0]) if reduce_op.operands else ""
+        else:
             return None
-
-        reduce_op, store = operations
 
         if reduce_op.opcode not in _VECTOR_REDUCE or store.opcode != "mem.store":
             return None
@@ -1225,10 +1346,9 @@ SCALAR_BODY_PLACEHOLDER
         if str(reduce_op.attrs.get("axis")) != "1":
             return None
 
-        source = str(reduce_op.operands[0])
         target = str(store.operands[1])
 
-        if str(store.operands[0]) != str(reduce_op.results[0].name):
+        if not truth and str(store.operands[0]) != str(reduce_op.results[0].name):
             return None
         if target != store.attrs.get("target") or target not in gm:
             return None
@@ -1238,9 +1358,9 @@ SCALAR_BODY_PLACEHOLDER
         tensor_infos = dict(context.tensors)
         dtype = _normalize_dtype(tensor_infos[target].dtype)
 
-        if dtype != "float32":
+        if dtype != ("bool" if truth else "float32"):
             return None
-        if _normalize_dtype(tensor_infos[source].dtype) != dtype:
+        if _normalize_dtype(tensor_infos[source].dtype) != "float32":
             return None
 
         input_shape = tensor_infos[source].source_shape or tensor_infos[source].shape
@@ -1270,6 +1390,8 @@ SCALAR_BODY_PLACEHOLDER
         width = int(width)
 
         if width <= 0 or width % 8 or width > 8192:
+            return None
+        if truth and width not in (16, 32, 64):
             return None
         # A row wider than one 64-lane repeat must be repeat aligned.
         if width > 64 and width % 64:
@@ -1301,13 +1423,19 @@ SCALAR_BODY_PLACEHOLDER
         per_row = 1 if width <= lanes else width // lanes
         src_stride = width // 8 if width <= lanes else 8
         fn = _VECTOR_REDUCE[reduce_op.opcode]
-        result_lanes = 1 if reduce_op.opcode == "reduce.sum" else 2
+        value_only = per_row == 1
+        result_lanes = 1 if value_only or reduce_op.opcode == "reduce.sum" else 2
         result_per_row = per_row * result_lanes
         # Two input buffers and one 32-byte-aligned result buffer share UB.
         # The repeat count applies to all row fragments, not just row count.
         ub_budget = 176 * 1024
         bytes_per_row = (2 * width + result_per_row) * 4
-        batch = min(128, 255 // per_row, (ub_budget - 31) // bytes_per_row)
+        if truth:
+            bytes_per_row += width * 8 + width // 8 + 3
+        batch = min(248 if value_only else 128, 255 // per_row,
+                    (ub_budget - 6 * 31) // bytes_per_row)
+        if truth:
+            batch = batch // (64 // width) * (64 // width)
         if batch < 1:
             return None
         result_bytes = ((batch * result_per_row * 4 + 31) // 32) * 32
@@ -1319,13 +1447,49 @@ SCALAR_BODY_PLACEHOLDER
         else:
             step = "nt_acc = nt_acc + nt_v;"
 
-        if per_row == 1:
-            store_rows = (
-                "        for (int64_t nt_i = 0; nt_i < nt_n; ++nt_i) {\n"
-                f"            nt_go.SetValue(nt_batch + nt_i, nt_part.GetValue(nt_i * {result_lanes}));\n"
-                "        }"
-            )
+        gm_type = "uint8_t" if truth else "float"
+        prepare_reduction = ""
+        reduction_output = "nt_part"
+        convert_output = ""
+        if value_only:
+            output_setup = f"""AscendC::TQue<AscendC::TPosition::VECOUT, 1> nt_output_queue;
+    pipe.InitBuffer(nt_output_queue, 1, {(batch + 31) // 32 * 32 if truth else result_bytes});"""
+            result_setup = f"auto nt_part = nt_output_queue.AllocTensor<{gm_type}>();"
+            order = (", AscendC::ReduceOrder::ORDER_ONLY_VALUE"
+                     if reduce_op.opcode != "reduce.sum" else "")
+            store_rows = f"""        nt_output_queue.EnQue(nt_part);
+        nt_part = nt_output_queue.DeQue<{gm_type}>();
+        AscendC::DataCopyPad(nt_go[nt_batch], nt_part,
+                            AscendC::DataCopyExtParams{{1, (uint32_t)(nt_n * sizeof({gm_type})), 0, 0, 0}});
+        nt_output_queue.FreeTensor(nt_part);"""
+            if truth:
+                tile_elements = batch * width
+                output_setup += f"""
+    AscendC::TBuf<AscendC::TPosition::VECCALC> nt_zeros, nt_ones, nt_mask, nt_stats, nt_half;
+    pipe.InitBuffer(nt_zeros, {tile_elements * 4});
+    pipe.InitBuffer(nt_ones, {tile_elements * 4});
+    pipe.InitBuffer(nt_mask, {(tile_elements // 8 + 31) // 32 * 32});
+    pipe.InitBuffer(nt_stats, {result_bytes});
+    pipe.InitBuffer(nt_half, {(batch * 2 + 31) // 32 * 32});
+    auto nt_zero = nt_zeros.Get<float>();
+    auto nt_one = nt_ones.Get<float>();
+    auto nt_bits = nt_mask.Get<uint8_t>();
+    auto nt_reduced = nt_stats.Get<float>();
+    auto nt_half_value = nt_half.Get<half>();
+    AscendC::Duplicate(nt_zero, 0.0f, {tile_elements});
+    AscendC::Duplicate(nt_one, 1.0f, {tile_elements});"""
+                prepare_reduction = f"""const int32_t nt_compare = ((nt_n * {width} + 63) / 64) * 64;
+        AscendC::Compares(nt_bits, nt_row, 0.0f, CMPMODE::EQ, nt_compare);
+        AscendC::Select(nt_row, nt_bits, nt_zero, nt_one,
+                        AscendC::SELMODE::VSEL_TENSOR_TENSOR_MODE, nt_compare);"""
+                reduction_output = "nt_reduced"
+                convert_output = """AscendC::Cast(nt_half_value, nt_reduced, AscendC::RoundMode::CAST_NONE, nt_n);
+        AscendC::Cast(nt_part, nt_half_value, AscendC::RoundMode::CAST_RINT, nt_n);"""
         else:
+            output_setup = f"""AscendC::TBuf<AscendC::TPosition::VECCALC> nt_reduce_buf;
+    pipe.InitBuffer(nt_reduce_buf, {result_bytes});"""
+            result_setup = "auto nt_part = nt_reduce_buf.Get<float>();"
+            order = ""
             store_rows = (
                 "        for (int64_t nt_i = 0; nt_i < nt_n; ++nt_i) {\n"
                 f"            float nt_acc = nt_part.GetValue(nt_i * {result_per_row});\n"
@@ -1338,25 +1502,25 @@ SCALAR_BODY_PLACEHOLDER
             )
 
         context.scheduled_metadata["ascendc_vector_tile"] = 1
+        # Reduction loads already mask padded lanes to the neutral element.
+        # A tile wider than the full physical row therefore reduces the same data.
 
         return f"""const int64_t nt_block_total = (int64_t)GetBlockNum();
 const int64_t nt_units = (({total}) + 31) / 32;
 const int64_t nt_chunk = ((nt_units + nt_block_total - 1) / nt_block_total) * 32;
 const int64_t nt_begin = (int64_t)GetBlockIdx() * nt_chunk;
 const int64_t nt_end = nt_begin + nt_chunk < ({total}) ? nt_begin + nt_chunk : ({total});
-if (({guard}) && ({total}) == ({rows}) && ({app_shape[1]}) == {width}
+if (({guard}) && ({total}) == ({rows}) && ({app_shape[1]}) >= {width}
     && ((uintptr_t){gm[source]} % 32ULL) == 0
     && ((uintptr_t){gm[target]} % 32ULL) == 0) {{
     AscendC::TPipe pipe;
     AscendC::TQue<AscendC::TPosition::VECIN, 2> nt_qe_row;
     pipe.InitBuffer(nt_qe_row, 2, {batch * width} * sizeof(float));
-    AscendC::TBuf<AscendC::TPosition::VECCALC> nt_reduce_buf;
-    pipe.InitBuffer(nt_reduce_buf, {result_bytes});
+    {output_setup}
     AscendC::GlobalTensor<float> nt_gx;
     nt_gx.SetGlobalBuffer((__gm__ float*)({gm[source]}), ({total}) * {width});
-    AscendC::GlobalTensor<float> nt_go;
-    nt_go.SetGlobalBuffer((__gm__ float*)({gm[target]}), {total});
-    auto nt_part = nt_reduce_buf.Get<float>();
+    AscendC::GlobalTensor<{gm_type}> nt_go;
+    nt_go.SetGlobalBuffer((__gm__ {gm_type}*)({gm[target]}), {total});
     if (nt_begin < nt_end) {{
         const int64_t nt_first = (nt_begin + {batch} <= nt_end) ? {batch} : (nt_end - nt_begin);
         auto nt_p = nt_qe_row.AllocTensor<float>();
@@ -1375,7 +1539,10 @@ if (({guard}) && ({total}) == ({rows}) && ({app_shape[1]}) == {width}
             nt_qe_row.EnQue(nt_p);
         }}
         nt_next += {batch};
-        AscendC::{fn}(nt_part, nt_row, {mask}, (int32_t)(nt_n * {per_row}), 1, 1, {src_stride});
+        {result_setup}
+        {prepare_reduction}
+        AscendC::{fn}({reduction_output}, nt_row, {mask}, (int32_t)(nt_n * {per_row}), 1, 1, {src_stride}{order});
+        {convert_output}
         nt_qe_row.FreeTensor(nt_row);
 {store_rows}
     }}
@@ -1482,7 +1649,8 @@ SCALAR_BODY_PLACEHOLDER
         # or overlaps (a strided loop broke correctness on 910B).
         fallback = (
             f"const int64_t nt_block_total = (int64_t)GetBlockNum();\n"
-            f"const int64_t nt_chunk = (({total}) + nt_block_total - 1) / nt_block_total;\n"
+            f"const int64_t nt_units = (({total}) + 31) / 32;\n"
+            f"const int64_t nt_chunk = ((nt_units + nt_block_total - 1) / nt_block_total) * 32;\n"
             f"const int64_t nt_begin = (int64_t)GetBlockIdx() * nt_chunk;\n"
             f"const int64_t nt_end = nt_begin + nt_chunk < ({total}) ? nt_begin + nt_chunk : ({total});\n"
             f"for (int64_t {self.index_name}=nt_begin; {self.index_name}<nt_end; ++{self.index_name}) {{\n"
@@ -1493,18 +1661,22 @@ SCALAR_BODY_PLACEHOLDER
         # output, partition on 32-element boundaries; serialize if the runtime
         # storage is not dense, disjoint and aligned.
         scalar_grid_tile = 4096
+        scalar_output_unit = 32
         if len(context.outputs) == 1:
             output = context.outputs[0]
             info = context.tensors[output]
+            if _normalize_dtype(info.dtype) in {"bool", "int8", "uint8"}:
+                # Byte stores share a 128-byte scalar cache line across AIVs.
+                scalar_output_unit = 128
             strides = info.source_strides or (info.attrs or {}).get("source_strides", ())
             if (info.ndim == 1 and len(strides) == 1) or _is_flat_row_major_output(context, info):
-                scalar_grid_tile = 32
+                scalar_grid_tile = scalar_output_unit
                 storage_guard = dense_staging_memory_guard(context, context.variables, context.outputs)
-                safe = f"(({storage_guard}) && ((uintptr_t){output} % 32ULL) == 0)"
+                safe = f"(({storage_guard}) && ((uintptr_t){output} % {scalar_grid_tile}ULL) == 0)"
                 fallback = (
                     f"const int64_t nt_block_total = (int64_t)GetBlockNum();\n"
-                    f"const int64_t nt_units = (({total}) + 31) / 32;\n"
-                    f"const int64_t nt_chunk = ((nt_units + nt_block_total - 1) / nt_block_total) * 32;\n"
+                    f"const int64_t nt_units = (({total}) + {scalar_grid_tile - 1}) / {scalar_grid_tile};\n"
+                    f"const int64_t nt_chunk = ((nt_units + nt_block_total - 1) / nt_block_total) * {scalar_grid_tile};\n"
                     f"const bool nt_parallel = {safe};\n"
                     f"const int64_t nt_begin = nt_parallel ? (int64_t)GetBlockIdx() * nt_chunk : 0;\n"
                     f"const int64_t nt_end = nt_parallel ? (nt_begin + nt_chunk < ({total}) ? nt_begin + nt_chunk : ({total})) : ((int64_t)GetBlockIdx() == 0 ? ({total}) : 0);\n"
@@ -1534,6 +1706,8 @@ SCALAR_BODY_PLACEHOLDER
         if vector_body is not None:
             task_body = vector_body.replace("SCALAR_BODY_PLACEHOLDER", fallback)
 
+        row_grid_tile = None
+        row_grid_total = None
         if selected is not None:
             plan, guard, arena = selected
             logical = allocate_private_symbol("nt_scalar_task", body, *names)
@@ -1576,15 +1750,23 @@ SCALAR_BODY_PLACEHOLDER
                     and canonical_offsets
                 )
             aligned = (
-                f"(((uintptr_t){context.outputs[0]} % 32ULL) == 0)"
+                f"(((uintptr_t){context.outputs[0]} % {scalar_output_unit}ULL) == 0)"
                 if row_partition else "false"
             )
+            # Partition the row domain at the smallest multiple of rows that
+            # keeps every block boundary aligned for scalar writes.
+            rows_per_unit = scalar_output_unit
+            if row_partition:
+                if len(source_shape) == 2 and source_shape[1].isdecimal():
+                    rows_per_unit //= math.gcd(scalar_output_unit, int(source_shape[1]))
+                row_grid_tile = rows_per_unit
+                row_grid_total = plan.tasks
             task_body = (
                 f"if ({guard}) {{\n"
                 + common.indent_block("\n".join(arena), "    ")
                 + f"\n    const bool nt_task_parallel = {aligned};\n"
-                + f"    const int64_t nt_task_units = (({plan.tasks}) + 31) / 32;\n"
-                + "    const int64_t nt_task_chunk = ((nt_task_units + (int64_t)GetBlockNum() - 1) / (int64_t)GetBlockNum()) * 32;\n"
+                + f"    const int64_t nt_task_units = (({plan.tasks}) + {rows_per_unit} - 1) / {rows_per_unit};\n"
+                + f"    const int64_t nt_task_chunk = ((nt_task_units + (int64_t)GetBlockNum() - 1) / (int64_t)GetBlockNum()) * {rows_per_unit};\n"
                 + "    const int64_t nt_task_begin = nt_task_parallel ? (int64_t)GetBlockIdx() * nt_task_chunk : 0;\n"
                 + f"    const int64_t nt_task_end = nt_task_parallel ? (nt_task_begin + nt_task_chunk < ({plan.tasks}) ? nt_task_begin + nt_task_chunk : ({plan.tasks})) : ((int64_t)GetBlockIdx() == 0 ? ({plan.tasks}) : 0);\n"
                 + f"    for (int64_t {logical}=nt_task_begin; {logical}<nt_task_end; ++{logical}) {{\n"
@@ -1593,6 +1775,42 @@ SCALAR_BODY_PLACEHOLDER
                 + common.indent_block(fallback, "    ")
                 + "\n}"
             )
+
+        if cube_body is None:
+            small_matmul = render_small_matmul(context, gm)
+            if small_matmul is not None:
+                # The vector grid has more workers than the scalar lowering.
+                # Keep the original serial order if the DMA guards fail.
+                scalar_matmul = (
+                    "if (GetBlockIdx() == 0) {\n"
+                    f"    for (int64_t {self.index_name}=0; {self.index_name}<({total}); ++{self.index_name}) {{\n"
+                    f"{common.indent_block(body, '        ')}\n"
+                    "    }\n}"
+                )
+                task_body = small_matmul.replace(
+                    "SMALL_MATMUL_FALLBACK", scalar_matmul
+                )
+                row_grid_tile = None
+            else:
+                short_softmax = render_short_row_softmax(context, gm, total)
+                if short_softmax is not None:
+                    task_body = short_softmax.replace("SHORT_ROW_SOFTMAX_FALLBACK", task_body)
+                    row_grid_tile = None
+                else:
+                    row_graph = render_row_graph(context, gm)
+                    if row_graph is not None:
+                        task_body = row_graph.replace("ROW_GRAPH_FALLBACK", task_body)
+                        row_grid_tile = None
+                    else:
+                        row_dot = render_row_dot(context, gm, total)
+                        if row_dot is not None:
+                            task_body = row_dot.replace("ROW_DOT_FALLBACK", task_body)
+                            row_grid_tile = None
+                        else:
+                            repeat_copy = render_repeat_copy(context, gm, total)
+                            if repeat_copy is not None:
+                                task_body = repeat_copy.replace("REPEAT_COPY_FALLBACK", task_body)
+                                row_grid_tile = None
 
         support = "\n\n".join(
             (
@@ -1610,8 +1828,13 @@ SCALAR_BODY_PLACEHOLDER
         ]
         kernel_name = context.kernel.kernel_name
         grid_tile = context.scheduled_metadata.get("ascendc_vector_tile", scalar_grid_tile)
+        total_c = context.scheduled_metadata.get("ascendc_vector_total", total_c)
+        if row_grid_tile is not None:
+            grid_tile = row_grid_tile
+            total_c = row_grid_total
         grid_cap = os.environ.get("NINETOOTHED_ASCENDC_BLOCKS", "48")
         cube = bool(context.scheduled_metadata.get("ascendc_cube"))
+        context.scheduled_metadata["ascendc_core_type"] = "mixed" if cube else "vector"
         kernel_type_line = (
             "    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_1);"
             if cube

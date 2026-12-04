@@ -34,6 +34,9 @@ from ninetoothed.backends.emitters.expressions import (
     default_strides as _default_strides,
 )
 from ninetoothed.backends.emitters.expressions import (
+    fold_additive_zero as _fold_additive_zero,
+)
+from ninetoothed.backends.emitters.expressions import (
     integer_expr as _integer_expr,
 )
 from ninetoothed.backends.emitters.expressions import (
@@ -848,8 +851,7 @@ def _render_body(
     output = outputs[0] if outputs else "out"
     lines: list[str] = []
     enable_index_cse = (
-        not target.vector_value_semantics
-        and not cooperative_reduction_program
+        not cooperative_reduction_program
         and outer_index_expr != inner_index_expr
     )
 
@@ -896,20 +898,43 @@ def _render_body(
             )
             inner_index_expr = "nt_inner_index"
 
-        coord_names: list[str] = []
+        if not (vector_program and coordinate_exprs):
+            coord_names: list[str] = []
+            flat_tail = all(_is_one_expr(axis) for axis in axes[:-1])
 
-        for dim in range(len(axes)):
-            name = f"nt_i{dim}"
-            lines.append(
-                target.local_decl(
-                    index_type,
-                    name,
-                    _axis_offset_expr(axes, dim, inner_index_expr, target),
+            for dim in range(len(axes)):
+                name = f"nt_i{dim}"
+                expression = (
+                    # ``inner_index_expr`` is bounded by the product of the
+                    # tile axes, so a leading axis of extent one has the single
+                    # coordinate zero.  Decoding it as ``inner // rest`` emits a
+                    # division that is statically zero and keeps the address
+                    # round trip alive.
+                    "0"
+                    if dim == 0 and _is_one_expr(axes[dim])
+                    else (
+                        # Every leading axis is a unit extent, so the tile is a
+                        # flat run along the trailing axis and the linear index
+                        # already *is* that coordinate (``inner % T`` for
+                        # ``inner < T``).
+                        inner_index_expr
+                        if flat_tail and dim == len(axes) - 1
+                        else _axis_offset_expr(axes, dim, inner_index_expr, target)
+                    )
                 )
-            )
-            coord_names.append(name)
 
-        coordinate_exprs = tuple(coord_names)
+                if _is_zero_expr(expression):
+                    coord_names.append("0")
+                    continue
+
+                lines.append(target.local_decl(index_type, name, expression))
+                coord_names.append(name)
+
+            coordinate_exprs = tuple(coord_names)
+        # A vector reduction program already receives its tile coordinates
+        # (row, offsets) from ``_reduction_program_domain``.  Re-deriving them
+        # from the linear index adds a runtime division and remainder to every
+        # address and mask, which is measurable for narrow rows.
 
     ctx = _EmitContext(
         target=target,
@@ -1211,7 +1236,9 @@ def _constant_true(condition: str) -> bool:
 
 
 _NONNEGATIVE_SYMBOL = re.compile(
-    r"^(?:offsets|nt_i\d+|\d+|[A-Za-z_]\w*(?:_size_\d+|_stride_\d+|_size_\d+_\w*)|BLOCK)$"
+    r"^(?:offsets|index|nt_i\d+|nt_outer_index|nt_inner_index|nt_reduction_rows"
+    r"|nt_matrix_row|nt_matrix_col|\d+"
+    r"|[A-Za-z_]\w*(?:_size_\d+|_stride_\d+|_size_\d+_\w*)|BLOCK)$"
 )
 _NONNEGATIVE_OPERATORS = re.compile(
     r"[+*/%().,\s]|\b\d+\b|\b[A-Za-z_]\w*\b"
@@ -1273,6 +1300,7 @@ def _simplify_mask(expression: str) -> str:
     while pending:
         for part in _split_conjunction(pending.pop()):
             part = _strip_outer_parens(part)
+            part = _fold_additive_zero(part)
 
             if len(_split_conjunction(part)) > 1:
                 pending.append(part)
@@ -1289,7 +1317,13 @@ def _simplify_mask(expression: str) -> str:
         return "True"
     if len(unique) == 1:
         return unique[0]
-    return " & ".join(f"({condition})" for condition in unique)
+
+    normalized = [_strip_redundant_parens(condition) for condition in unique]
+    canonical = list(dict.fromkeys(normalized))
+
+    if len(canonical) == 1:
+        return canonical[0]
+    return " & ".join(f"({condition})" for condition in canonical)
 
 
 def _mask_for_coords(coords: tuple[str, ...], ctx: _EmitContext) -> str | None:
@@ -1436,6 +1470,8 @@ def _emit_value(name: str, ctx: _EmitContext) -> str:
 
     if ctx.bindings and name in ctx.bindings:
         bound = ctx.bindings[name]
+        import sys as _sys
+        print(f"DBGBIND name={name} bound={bound!r} reduce_index={ctx.reduce_index} reduce_axis={ctx.reduce_axis}", file=_sys.stderr)
 
         if (
             ctx.target.vector_value_semantics
@@ -1492,9 +1528,13 @@ def _emit_value(name: str, ctx: _EmitContext) -> str:
         if ctx.vector_program and name in ctx.scheduled_reductions:
             operator = op.opcode[len("reduce.") :]
             operand_axes = _value_axes(op.operands[0], ctx)
-            operand = _emit_element(
-                op.operands[0], _current_coords(operand_axes, ctx), ctx
-            )
+            # Materialize the operand through ``_emit_value`` instead of
+            # inlining its element expression here.  A vector operand such as
+            # ``x + residual`` is otherwise re-expanded (including its loads
+            # and mask arithmetic) for every later consumer of the same SSA
+            # value.  Emitting one local tile keeps the reduction and all
+            # subsequent uses on the same value.
+            operand = _emit_value(op.operands[0], ctx)
 
             result_type = ssa.Type(
                 kind="scalar",
@@ -1508,8 +1548,11 @@ def _emit_value(name: str, ctx: _EmitContext) -> str:
             else:
                 identity = _reduction_identity(operator, result_type, ctx.target)
 
-            mask = _reduction_input_mask(
-                op.operands[0], _current_coords(operand_axes, ctx), ctx
+            mask = _materialize_bool_expr(
+                _reduction_input_mask(
+                    op.operands[0], _current_coords(operand_axes, ctx), ctx
+                ),
+                ctx,
             )
 
             if mask is not None:
@@ -1536,8 +1579,11 @@ def _emit_value(name: str, ctx: _EmitContext) -> str:
                 .get("enabled", False)
             ):
                 operand_axes = _value_axes(op.operands[0], ctx)
-                mask = _reduction_input_mask(
-                    op.operands[0], _current_coords(operand_axes, ctx), ctx
+                mask = _materialize_bool_expr(
+                    _reduction_input_mask(
+                        op.operands[0], _current_coords(operand_axes, ctx), ctx
+                    ),
+                    ctx,
                 )
 
                 if mask is not None:
@@ -1835,7 +1881,51 @@ def _binary_expr(operator: str, op: ssa.Operation, ctx: _EmitContext) -> str:
 
     args = tuple(_emit_value(operand, ctx) for operand in op.operands)
 
+    if operator in {"div", "truediv"} and ctx.target.hoist_broadcast_reciprocal:
+        reciprocal = _broadcast_reciprocal_div(op, args, ctx)
+
+        if reciprocal is not None:
+            return reciprocal
+
     return _render_scalar_expr(op, args, ctx)
+
+
+def _broadcast_reciprocal_div(
+    op: ssa.Operation, args: tuple[str, ...], ctx: _EmitContext
+) -> str | None:
+    """Rewrite ``a / b`` as ``a * (1 / b)`` when ``b`` is a broadcast tile.
+
+    ``b`` being broadcast means the tile holds only ``prod(b_axes)`` unique
+    values, so the divide is hoisted to those lanes and the rest of the tile
+    multiplies.  Restricted to float32 results: that is the width where the
+    IEEE divide is measurably more expensive than a multiply on the C500 and
+    where the two forms agree to ~1 ulp (tolerance-level), while half
+    precision kernels keep their original division.
+    """
+    if not op.results or len(op.operands) != 2:
+        return None
+
+    result = op.results[0]
+
+    if _normalize_dtype(result.type.dtype) != "float32":
+        return None
+
+    result_axes = _value_axes(result.name, ctx)
+    divisor_axes = _value_axes(op.operands[1], ctx)
+
+    if not result_axes or len(divisor_axes) != len(result_axes):
+        return None
+
+    broadcasts = [
+        (str(axis), str(result_axis))
+        for axis, result_axis in zip(divisor_axes, result_axes)
+        if str(axis) != str(result_axis)
+    ]
+
+    if not broadcasts or any(axis != "1" for axis, _result in broadcasts):
+        return None
+
+    return f"({args[0]} * (1.0 / {args[1]}))"
 
 
 def _emit_linalg_dot(
@@ -2935,6 +3025,8 @@ def _load_tensor_at(
     dtype_level = _dtype_level(name, ctx) if level is None else level
     axes = _access_axes(info, ctx, dtype_level, fallback=_value_axes(name, ctx))
     view_index = _linearized_index(coords, axes) if coords else "0"
+    import sys as _sys
+    print(f"DBGAT name={name} coords={coords} axes={axes} view_index={view_index!r} reduce_index={ctx.reduce_index} reduce_axis={ctx.reduce_axis}", file=_sys.stderr)
     source_index = _target_index_expr(
         ctx.target,
         _source_index_for_value(
@@ -2993,6 +3085,12 @@ def _masked_load(
     ctx: _EmitContext,
 ) -> str:
     other = _load_other(info)
+
+    if ctx.target.vector_value_semantics:
+        # Bounds masks for tiled accesses can be long and are often shared by
+        # several loads in the same program.  Keep one boolean tile instead of
+        # expanding the same integer arithmetic at every load site.
+        mask = _materialize_bool_expr(mask, ctx, threshold=64)
 
     scalar_view = info is not None and info.ndim == 0
     load = (
@@ -3970,6 +4068,8 @@ def _region_yield(
 
 def _tensor_value(name: str, ctx: _EmitContext) -> str:
     info = ctx.tensor_infos.get(name, _TensorInfo(name=name))
+    import sys as _sys
+    print(f"DBGTV name={name} ndim={info.ndim} reduce_axis={ctx.reduce_axis} reduce_index={ctx.reduce_index} axes={_value_axes(name, ctx)}", file=_sys.stderr)
 
     if info.attrs is not None and info.attrs.get("source_ndim") == 0 and info.shape:
         return _load_tensor_at(name, _current_coords(_value_axes(name, ctx), ctx), ctx)
@@ -4005,6 +4105,8 @@ def _load_tensor(
     extract_indices: tuple[str, ...] = (),
     value_coords: tuple[str, ...] = (),
 ) -> str:
+    import sys as _sys
+    print(f"DBGLOAD name={name} view_index={view_index!r} reduce_index={ctx.reduce_index} reduce_axis={ctx.reduce_axis}", file=_sys.stderr)
     info = ctx.tensor_infos.get(name)
     source_index = _target_index_expr(
         ctx.target,
@@ -4061,7 +4163,21 @@ def _index_expr_is_vector(source_index: str, ctx: _EmitContext) -> bool:
 
 def _load_source_tensor(name: str, indices: tuple[str, ...], ctx: _EmitContext) -> str:
     info = ctx.tensor_infos.get(name)
+    level = _dtype_level(name, ctx)
     source_index = _target_index_expr(ctx.target, _source_linear_index(info, indices))
+
+    if len(indices) == 1:
+        source_index = _flat_elementwise_source_coord(
+            source_index, info, ctx, level
+        )
+        collapsed = _flat_elementwise_source_index(indices[0], info, ctx, level)
+
+        if collapsed != indices[0]:
+            # The bound check is written against the tile address; reuse the
+            # collapsed flat index so the division disappears from the mask
+            # too, leaving the compiler free to drop the index CSE locals.
+            indices = (collapsed,)
+
     base_mask = (
         _load_base_mask(source_index, ctx)
         if ctx.target.vector_value_semantics
@@ -4171,6 +4287,63 @@ def _template_with_extract_indices(
     )
 
 
+def _template_coords(
+    shape: tuple[str, ...],
+    view_index: str,
+    ctx: _EmitContext,
+    value_coords: tuple[str, ...],
+    info: "_TensorInfo | None" = None,
+) -> tuple[str, ...]:
+    """Coordinates to substitute into an access template.
+
+    A vector reduction program already holds the tile coordinates as
+    ``(row, offsets)``.  Decoding the linear view index again would
+    re-introduce a runtime division/modulo per element; reuse the tile
+    coordinates whenever the template describes exactly that tile.
+    """
+    if (
+        ctx.vector_program
+        and ctx.coordinate_exprs
+        and ctx.reduction_schedule is not None
+        and len(shape) == len(ctx.coordinate_exprs)
+    ):
+        # ``value_coords`` are decoded from the linear index; the program's own
+        # tile coordinates describe the same tile without the division.  The
+        # index may already have been replaced by its CSE local
+        # (``nt_inner_index``), so compare against the tile's linear index.
+        tile_index = _linearized_index(ctx.coordinate_exprs, shape)
+
+        if _strip_redundant_parens(view_index) == _strip_redundant_parens(tile_index):
+            return ctx.coordinate_exprs
+
+    output_axes = (
+        tuple(str(axis) for axis in _value_axes(info.name, ctx))
+        if info is not None
+        else tuple(str(axis) for axis in ctx.output_axes)
+    )
+
+    if (
+        not ctx.block_program
+        and not ctx.vector_program
+        and len(shape) == len(output_axes)
+        and all(
+            _strip_redundant_parens(dim) == _strip_redundant_parens(output_axis)
+            for dim, output_axis in zip(shape, output_axes)
+        )
+    ):
+        # The template describes exactly the program's value tile, so its
+        # coordinates are the tile coordinates the program already holds.
+        # Decoding the linear view index instead re-derives every coordinate
+        # with a division, and a unit-extent axis decodes to a division that is
+        # statically zero.
+        return _current_coords(output_axes, ctx)
+
+    if len(value_coords) == len(shape):
+        return value_coords
+
+    return _coords_from_linear(view_index, shape, ctx.target)
+
+
 def _source_index_for_value(
     info: _TensorInfo | None,
     view_index: str,
@@ -4188,11 +4361,7 @@ def _source_index_for_value(
     shape = tuple(str(dim) for dim in template.get("shape", ())) or _tensor_axes(
         info, fallback=ctx.output_axes
     )
-    coords = (
-        value_coords
-        if len(value_coords) == len(shape)
-        else _coords_from_linear(view_index, shape, ctx.target)
-    )
+    coords = _template_coords(shape, view_index, ctx, value_coords, info=info)
 
     if extract_indices:
         overridden_template = _template_with_extract_indices(
@@ -4215,12 +4384,15 @@ def _source_index_for_value(
     split_index = _source_index_from_offsets(info, template, replacements, ctx)
 
     if split_index is not None:
-        return _add_jagged_base_offset(split_index, template, replacements)
-    return _add_jagged_base_offset(
-        _replace_symbols(str(template.get("linear_offset", view_index)), replacements),
-        template,
-        replacements,
-    )
+        result = _add_jagged_base_offset(split_index, template, replacements)
+    else:
+        result = _add_jagged_base_offset(
+            _replace_symbols(str(template.get("linear_offset", view_index)), replacements),
+            template,
+            replacements,
+        )
+
+    return _flat_elementwise_source_index(result, info, ctx, level)
 
 
 def _jagged_runtime_replacements(
@@ -4394,7 +4566,7 @@ def _mask_from_template_offsets(
         return None
 
     shape = tuple(str(dim) for dim in template.get("shape", ())) or ctx.output_axes
-    coords = _coords_from_linear(view_index, shape, ctx.target)
+    coords = _template_coords(shape, view_index, ctx, (), info=info)
     replacements = {"outer_index": ctx.outer_index_expr}
     replacements.update({f"value_{index}": coord for index, coord in enumerate(coords)})
     replacements.update(_jagged_extent_replacements(ctx))
@@ -4406,6 +4578,15 @@ def _mask_from_template_offsets(
             ctx.target, _replace_symbols(offset, replacements)
         )
         offset_expr = _materialize_index_expr(offset_expr, ctx, threshold=48)
+
+        if len(offsets) == 1:
+            # A flat tile accesses a contiguous source through
+            # ``(index // T) * T + index % T``; checking the tile's own flat
+            # index keeps the division out of the mask as well.
+            offset_expr = _flat_elementwise_source_index(
+                offset_expr, info, ctx, _dtype_level(info.name, ctx)
+            )
+
         dim_expr = _replace_symbols(dim, replacements)
         checks.append(f"(({offset_expr}) >= 0)")
         checks.append(f"(({dim_expr}) > ({offset_expr}))")
@@ -4503,12 +4684,39 @@ def _combined_mask(
             shape = (
                 tuple(str(dim) for dim in template.get("shape", ())) or ctx.output_axes
             )
-            coords = (
-                value_coords
-                if len(value_coords) == len(shape)
-                else _coords_from_linear(view_index, shape, target)
-            )
-            replacements = {"outer_index": ctx.outer_index_expr}
+            coords = _template_coords(shape, view_index, ctx, value_coords, info=info)
+
+            if (
+                base
+                and not extract_indices
+                and ctx.vector_program
+                and ctx.coordinate_exprs
+                and ctx.reduction_schedule is not None
+                and coords == ctx.coordinate_exprs
+            ):
+                # A whole-tile access: the program mask already bounds every
+                # coordinate of the tile, so the per-dimension template checks
+                # are redundant.  Clearing them removes a dozen integer
+                # comparisons and divisions from each element.
+                return masks[0]
+            # A rank-one source that the layout never indexes by the row
+            # coordinate (``gamma.tile((hidden,))`` broadcast through
+            # ``expand((1, -1))``) has a purely spurious ``outer_index`` in
+            # its bounds mask: its own row extent is one.  Substituting zero
+            # keeps the mask one-dimensional, which row-batched reductions
+            # need in order to broadcast it against a rank-one pointer.
+            outer_symbol = ctx.outer_index_expr
+            offset_terms = tuple(str(offset) for offset in template.get("offsets", ()))
+
+            if (
+                info is not None
+                and int(info.attrs.get("source_ndim", info.ndim) or 0) == 1
+                and offset_terms
+                and not any("outer_index" in term for term in offset_terms)
+            ):
+                outer_symbol = "0"
+
+            replacements = {"outer_index": outer_symbol}
             replacements.update(
                 {f"value_{index}": coord for index, coord in enumerate(coords)}
             )
@@ -4529,6 +4737,13 @@ def _combined_mask(
             if template_mask and template_mask != "True":
                 masks.append(_target_index_expr(target, template_mask))
 
+                simplified = _flat_elementwise_mask(
+                    info, ctx, view_index, base, level=dtype_level
+                )
+
+                if simplified is not None:
+                    return simplified
+
     if (
         template is None
         and info is not None
@@ -4545,13 +4760,22 @@ def _combined_mask(
         return None
 
     if len(masks) == 1:
-        return masks[0]
+        # A single mask is still assembled from one check per coordinate plus
+        # the view mask, and expansion repeats each check.  The simplification
+        # only drops constant-true and duplicate conjuncts, so applying it to a
+        # lone mask is as safe as applying it to a conjunction of several.
+        return _simplify_mask(masks[0])
     return _simplify_mask(" & ".join(f"({mask})" for mask in masks))
 
 
 def _zero_offset_expr(expr: str) -> bool:
     """Whether a view linear offset is statically zero (``0 * stride``)."""
     return _is_zero_expr(expr) or bool(re.fullmatch(r"0\s*\*\s*.+", expr.strip()))
+
+
+def _drop_parens(expr: str) -> str:
+    """Drop whitespace and every parenthesis from an integer expression."""
+    return re.sub(r"[()\s]", "", expr)
 
 
 def _strip_redundant_parens(expr: str) -> str:
@@ -4574,6 +4798,211 @@ def _strip_redundant_parens(expr: str) -> str:
         if not outer:
             break
         expr = expr[1:-1]
+
+    return expr
+
+
+def _flat_elementwise_layout(
+    info: _TensorInfo | None,
+    ctx: _EmitContext,
+    level: int,
+):
+    """Return the access template for a flat-contiguous elementwise program."""
+    if not ctx.target.vector_value_semantics:
+        return None
+    if ctx.block_program or ctx.native_block_program or ctx.vector_program:
+        return None
+    if ctx.cooperative_reduction_program or ctx.reduce_axis is not None:
+        return None
+
+    ssa_program = getattr(ctx.kernel, "ssa", None)
+    schedule = dict(getattr(ssa_program, "metadata", {}).get("schedule", {}))
+
+    if schedule.get("granularity") != "elementwise-grid":
+        return None
+    if info is None or not info.source_shape:
+        return None
+    if info.view_linear_offset and not _zero_offset_expr(info.view_linear_offset):
+        return None
+    if info.attrs and info.attrs.get("jagged_offsets_param"):
+        return None
+
+    layout_ops = tuple(info.attrs.get("layout_operations", ())) if info.attrs else ()
+    if any(op != "tile" for op in layout_ops):
+        return None
+
+    return _access_template(info, level)
+
+
+def _index_symbol_expr(expr: str, ctx: _EmitContext) -> str:
+    """Resolve an index local that the program bound earlier in its body."""
+    name = expr.strip()
+
+    if not re.fullmatch(r"[A-Za-z_]\w*", name) or name == ctx.target.index_name:
+        return expr
+
+    for line in reversed(ctx.lines):
+        match = re.match(rf"^\s*{re.escape(name)}\s*=\s*(.+?)\s*$", line)
+
+        if match is not None:
+            return match.group(1)
+
+    return expr
+
+
+def _flat_index_tile(ctx: _EmitContext) -> str | None:
+    """Return the tile width of an ``index // T`` / ``index % T`` round trip.
+
+    The index CSE pass may bind those two subexpressions to locals, so the
+    outer half is resolved through the program body when it is a bare symbol.
+    """
+    outer = _drop_parens(_index_symbol_expr(ctx.outer_index_expr or "", ctx))
+    inner = _drop_parens(_index_symbol_expr(ctx.inner_index_expr or "", ctx))
+
+    if not outer or not inner:
+        return None
+
+    match = re.fullmatch(r"(?:index)//([A-Za-z_0-9]+)", outer)
+
+    if match is None:
+        return None
+
+    tile = match.group(1)
+
+    return tile if inner == f"index%{tile}" else None
+
+
+def _flat_elementwise_roundtrip(
+    info: _TensorInfo | None,
+    ctx: _EmitContext,
+    level: int,
+    view_index: str,
+) -> str | None:
+    """Return the tile width when a flat access is an index round trip."""
+    template = _flat_elementwise_layout(info, ctx, level)
+
+    if template is None:
+        return None
+
+    offsets = tuple(str(value) for value in template.get("offsets", ()))
+
+    if len(offsets) != 1:
+        return None
+
+    shape = tuple(str(dim) for dim in template.get("shape", ()))
+    coords = _coords_from_linear(view_index, shape, ctx.target)
+
+    if len(coords) != 1:
+        return None
+
+    tile = _flat_index_tile(ctx)
+
+    if tile is None:
+        return None
+
+    roundtrip = re.fullmatch(
+        rf"outer_index\*{re.escape(tile)}\+value_0", _drop_parens(offsets[0])
+    )
+
+    return tile if roundtrip is not None else None
+
+
+def _resolve_index_locals(expr: str, ctx: _EmitContext) -> str:
+    """Substitute index locals bound earlier in the body into ``expr``.
+
+    The index CSE pass binds ``index // T`` and ``index % T`` to locals such as
+    ``nt_outer_index``/``nt_i0``, and a flat tile address then reaches the
+    emitter as ``outer_index * T + nt_i0``.  Resolving those names back to the
+    arithmetic they were bound to is what lets the flat collapse fire.
+    """
+    index_name = ctx.target.index_name
+
+    for _ in range(8):
+        substituted = False
+
+        for symbol in _expression_symbols(expr):
+            if symbol == index_name:
+                continue
+
+            definition = _index_symbol_expr(symbol, ctx)
+
+            if definition == symbol:
+                continue
+
+            expr = re.sub(rf"\b{re.escape(symbol)}\b", f"({definition})", expr)
+            substituted = True
+
+        if not substituted:
+            break
+
+    return expr
+
+
+def _flat_index_bounds(ctx: _EmitContext) -> tuple[str, str, str | None]:
+    tile = _flat_index_tile(ctx)
+
+    if tile is None:
+        return "", "", None
+
+    outer = _drop_parens(_index_symbol_expr(ctx.outer_index_expr or "", ctx))
+    inner = _drop_parens(_index_symbol_expr(ctx.inner_index_expr or "", ctx))
+
+    return outer, inner, tile
+
+
+def _flat_elementwise_source_index(
+    expr: str,
+    info: _TensorInfo | None,
+    ctx: _EmitContext,
+    level: int,
+) -> str:
+    """Collapse ``(index // T) * T + index % T`` to ``index``."""
+    template = _flat_elementwise_layout(info, ctx, level)
+
+    if template is None:
+        return expr
+
+    offsets = tuple(str(value) for value in template.get("offsets", ()))
+
+    if len(offsets) != 1:
+        return expr
+
+    outer, inner, tile = _flat_index_bounds(ctx)
+
+    if tile is None:
+        return expr
+
+    normalized = re.sub(r"\*1$", "", _drop_parens(_resolve_index_locals(expr, ctx)))
+
+    if normalized == f"{outer}*{tile}+{inner}":
+        return ctx.target.index_name
+
+    return expr
+
+
+def _flat_elementwise_source_coord(
+    expr: str,
+    info: _TensorInfo | None,
+    ctx: _EmitContext,
+    level: int,
+) -> str:
+    """Collapse a flat source coordinate ``index % T`` to ``index``."""
+    if _flat_elementwise_layout(info, ctx, level) is None:
+        return expr
+
+    outer, inner, tile = _flat_index_bounds(ctx)
+
+    if tile is None:
+        return expr
+
+    normalized = re.sub(r"\*1$", "", _drop_parens(_resolve_index_locals(expr, ctx)))
+
+    if normalized in {
+        f"index%{tile}",
+        inner,
+        f"{outer}*{tile}+{inner}",
+    }:
+        return ctx.target.index_name
 
     return expr
 
@@ -4651,17 +5080,11 @@ def _flat_elementwise_mask(
     # it as ``outer_index * T + value_0``.  Only when the template offset has
     # exactly this shape (and the two halves use the same T) is the round trip
     # the flat index; otherwise keep the general expression.
-    outer_match = re.search(
-        r"index\s*\)*\s*//\s*\(+\s*([A-Za-z_]\w*)\s*\)+", ctx.outer_index_expr
-    )
-    coord_match = re.search(r"index\s*%\s*\(?\s*([A-Za-z_]\w*)\s*\)?", view_index)
+    tile = _flat_index_tile(ctx)
     roundtrip = (
-        outer_match is not None
-        and coord_match is not None
-        and outer_match.group(1) == coord_match.group(1)
+        tile is not None
         and re.fullmatch(
-            rf"\(?outer_index\*{re.escape(outer_match.group(1))}\)?\+value_0",
-            _strip_redundant_parens(offsets[0]),
+            rf"outer_index\*{re.escape(tile)}\+value_0", _drop_parens(offsets[0])
         )
         is not None
     )
@@ -4739,17 +5162,21 @@ def _materialize_bool_expr(
     if expr is None:
         return None
 
-    if ctx.target.vector_value_semantics:
-        return expr
-
     if len(expr) < threshold or _valid_symbol(expr):
         return expr
+
+    cache_key = ("bool", expr)
+
+    if ctx.materialized is not None and cache_key in ctx.materialized:
+        return ctx.materialized[cache_key]
 
     local = _fresh_temp(ctx, "nt_pred")
     ctx.lines.append(
         ctx.target.local_decl(ssa.Type(kind="scalar", dtype="bool"), local, expr)
     )
 
+    if ctx.materialized is not None:
+        ctx.materialized[cache_key] = local
     return local
 
 
@@ -5166,6 +5593,13 @@ def _axis_offset_expr(
 
     if len(axes) <= 1:
         return index
+
+    # A modulo by a unit extent is always zero, and an axis whose extent is
+    # one has the single coordinate zero.  Rendering ``index % 1`` (or
+    # ``(index // stride) % 1``) leaves a runtime modulo in every address and
+    # every bounds check of a broadcast tile.
+    if int(dim) > 0 and _is_one_expr(axes[int(dim)]):
+        return "0"
 
     index_expr = index if _valid_symbol(str(index)) else f"({index})"
 

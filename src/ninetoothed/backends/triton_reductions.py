@@ -14,6 +14,7 @@ The optional block pass selects FP32 reductions with explicit axes. Parallel
 summation can change rounding relative to the serial fallback.
 """
 
+import os
 from dataclasses import replace
 from math import prod
 
@@ -66,6 +67,20 @@ def _short_reduction_candidate(kernel, reduction):
     """
     optimization = kernel.ssa.metadata.get("optimization", {})
     single_row_tile = reduction["parallel_shape"] == ("1",)
+
+    if single_row_tile:
+        # Row batching renames the program's row axis to a batch of rows and
+        # re-derives each element address from it.  A kernel whose every source
+        # is 1-D has no row stride to re-derive from (``dot`` squeezes a 1-D
+        # vector into a (1, N) tile), so the launch would ask for N rows while
+        # the tile carries one and Triton rejects the shape mismatch.
+        source_ranks = [
+            tensor.attrs.get("source_ndim", tensor.ndim) or 1
+            for tensor in kernel.tensors
+        ]
+
+        if source_ranks and max(source_ranks) < 2:
+            return None
 
     if (
         reduction["axis"] != 1
@@ -132,12 +147,33 @@ def _short_reduction_candidate(kernel, reduction):
         custom_tiling = tensor.attrs.get("custom_tiling", True)
 
         if single_row_tile:
+            # Broadcast-only layout operations (``expand``, ``unsqueeze`` and
+            # ``squeeze``) do not change the row domain: a parameter such as
+            # ``gamma[None, :].expand((rows, -1))`` still reads one value per
+            # column.  Rejecting them kept row batching off for every
+            # layer-norm / rms-norm style kernel, which is exactly the shape
+            # that benefits most from packing several short rows into one
+            # program.
             if (
                 custom_tiling
-                or layout_ops != {"tile"}
+                or layout_ops - {"tile", "expand", "unsqueeze", "squeeze", "_slice_dim"}
                 or source_rank not in {1, 2}
-                or len(layout.application_shape) != source_rank
-                or layout.application_shape[0].render() != "1"
+                # A one-dimensional parameter broadcast to ``(rows, cols)``
+                # keeps one value per column; its application shape gains a
+                # leading extent of one instead of matching ``source_rank``.
+                or len(layout.application_shape) not in {source_rank, 2}
+                or (
+                    layout.application_shape[0].render() != "1"
+                    # A rank-one parameter tiled straight to the column extent
+                    # (``gamma.tile((hidden,))`` followed by ``expand((1, -1))``,
+                    # which the layout keeps at rank one) also reads exactly
+                    # one value per column and is safe to row-batch.
+                    and not (
+                        len(layout.application_shape) == 1
+                        and layout.application_shape[0].render()
+                        == str(reduction["extent"])
+                    )
+                )
             ):
                 return None
         elif (
@@ -168,12 +204,18 @@ def short_reduction_row_batch(kernel, reduction):
     if not width.isdecimal() or not 2 <= int(width) <= 128:
         return 1
 
+    column_block = 1 << (int(width) - 1).bit_length()
+    override = os.environ.get("NINETOOTHED_REDUCTION_ROWS")
+
     if single_row_tile:
-        return 8
+        # Pack rows until the program holds about 1024 elements.  The device
+        # reaches peak throughput at 32 rows of 32 columns; smaller batches
+        # leave the reduction lanes under-used.
+        if override and override.isdigit():
+            return max(1, int(override))
+        return min(64, max(8, 1024 // column_block))
 
     # Short windows can use a wider row tile while keeping the block bounded.
-    column_block = 1 << (int(width) - 1).bit_length()
-
     return min(64, max(8, 256 // column_block))
 
 

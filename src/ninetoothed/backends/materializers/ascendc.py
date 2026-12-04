@@ -1,6 +1,7 @@
 """Local CANN compilation, NPU stream binding and artifact reload."""
 
 import subprocess
+from functools import partial
 from pathlib import Path
 
 from ninetoothed.backends.core import BuiltArtifact, Target
@@ -36,7 +37,11 @@ def _materialize(compilation, *, output_dir=None):
     return materialize_native_library(
         compilation,
         source_suffix="ascendc",
-        compile_library=_compile_library,
+        compile_library=partial(
+            _compile_library,
+            vector_only=compilation.artifact.metadata.get("ascendc_core_type")
+            == "vector",
+        ),
         wrapper=_ascendc_wrapper,
         output_dir=output_dir,
     )
@@ -55,7 +60,9 @@ def _ascendc_wrapper(function, abi, tensor_specs):
     )
 
 
-def _compile_library(source: Path, library: Path, *, arch: str, compiler=None) -> None:
+def _compile_library(
+    source: Path, library: Path, *, arch: str, compiler=None, vector_only=False
+) -> None:
     from ninetoothed.backends.materializers.native import native_library_output
 
     with native_library_output(library) as temporary:
@@ -65,7 +72,7 @@ def _compile_library(source: Path, library: Path, *, arch: str, compiler=None) -
             arch = resolve_ascendc_arch(arch)
 
             command = ascendc_compile_command(
-                source, temporary, arch=arch, ccec=compiler
+                source, temporary, arch=arch, ccec=compiler, vector_only=vector_only
             )
             subprocess.run(command, check=True)
 

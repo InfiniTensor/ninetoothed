@@ -504,16 +504,20 @@ def ascendc_compile_command(
     *,
     arch: str,
     ccec: str | None = None,
+    vector_only: bool = False,
 ) -> tuple[str, ...]:
     """Construct the shared-library command used by the AscendC materializer."""
     compiler = ccec or find_ccec()
     home = _ascend_home_for(compiler)
+    target_arch = normalize_ascendc_arch(arch)
+    if vector_only:
+        target_arch = f"{resolve_ascendc_arch(target_arch)}-vec"
     command = [
         compiler,
         "-O2",
         "-std=c++17",
         "-xcce",
-        f"--cce-aicore-arch={normalize_ascendc_arch(arch)}",
+        f"--cce-aicore-arch={target_arch}",
         "--cce-auto-sync",
         "-DL2_CACHE_HINT",
     ]

@@ -278,6 +278,7 @@ def compilation_toolchain_identity(compilation) -> Mapping[str, Any]:
                         "arch", "native"
                     )
                 ),
+                core_type=compilation.artifact.metadata.get("ascendc_core_type", "mixed"),
             )
         }
 

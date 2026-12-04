@@ -24,7 +24,10 @@ class ScalarTilePlan:
     scratch_bytes: int
 
 
-def plan_scalar_tiles(context, target, *, storage, budget, inline_elementwise=False):
+def plan_scalar_tiles(
+    context, target, *, storage, budget, inline_elementwise=False,
+    materialize_row_reductions=False,
+):
     if any(
         name.startswith("nt_")
         for name in (*context.variables, *context.outputs, *context.shape_params)
@@ -43,9 +46,27 @@ def plan_scalar_tiles(context, target, *, storage, budget, inline_elementwise=Fa
         any(op.opcode == "scf.for" for op in all_ops)
         and sum(op.opcode in ("linalg.dot", "linalg.matmul") for op in all_ops) >= 2
     )
-    repeated_reductions = sum(op.opcode.startswith("reduce.") for op in all_ops) >= 2
+    reductions = tuple(op for op in all_ops if op.opcode.startswith("reduce."))
+    # A row reduction broadcast into a full output row would otherwise be
+    # recomputed for every output column, even when the graph reduces once.
+    row_shape = tuple(map(str, context.axes))
+    reused_row_reduction = (
+        materialize_row_reductions
+        and len(context.outputs) == 1
+        and len(row_shape) == 2
+        and row_shape[0] == "1"
+        and row_shape[1].isdecimal()
+        and int(row_shape[1]) > 1
+        and any(
+            op in operations
+            and len(op.operands) == 1
+            and str(op.attrs.get("axis")) == "1"
+            and tuple(map(str, context.value_types[op.operands[0]].shape)) == row_shape
+            for op in reductions
+        )
+    )
 
-    if not (loop_products or repeated_reductions):
+    if not (loop_products or len(reductions) >= 2 or reused_row_reduction):
         return None
 
     if any(

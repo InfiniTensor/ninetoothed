@@ -60,9 +60,16 @@ def linearized_index(indices: tuple[str, ...], axes: tuple[str, ...]) -> str:
     terms: list[str] = []
 
     for position, index in enumerate(indices):
+        # A unit-extent axis contributes a statically zero coordinate.  Adding
+        # its ``0 * stride`` term back to the linear index is the identity, and
+        # leaving it in place re-introduces a whole address expression that is
+        # later decoded again (``(index // T) * T + index % T``), so drop it.
+        if is_zero_expr(index):
+            continue
+
         stride = product(axes[position + 1 :])
         terms.append(f"({index}) * ({stride})" if stride != "1" else f"({index})")
-    return " + ".join(terms) if terms else "index"
+    return " + ".join(terms) if terms else "0" if indices else "index"
 
 
 def product(terms: tuple[str, ...]) -> str:
@@ -73,6 +80,25 @@ def product(terms: tuple[str, ...]) -> str:
 
 def factor(term: str) -> str:
     return term if valid_symbol(term) or term.isdecimal() else f"({term})"
+
+
+_ADDITIVE_ZERO = re.compile(r"\s*([+-])\s*\((?:0)\)(?=\s*[)&|<>=]|\s*$)")
+
+
+def fold_additive_zero(expression: str) -> str:
+    """Drop additive-zero terms from an integer expression.
+
+    Substituting a unit-extent tile coordinate into an address or a bounds
+    check renders as ``(expr + (0))``.  The term is an identity, but keeping it
+    hides the expression from duplicate-check elimination and emits an extra
+    integer add per element.
+    """
+    previous = None
+
+    while expression != previous:
+        previous = expression
+        expression = _ADDITIVE_ZERO.sub("", expression)
+    return expression
 
 
 def rewrite_index_math(expr: str, *, c_style: bool) -> str:
@@ -93,7 +119,7 @@ def rewrite_index_math(expr: str, *, c_style: bool) -> str:
                 _rewrite_floor_arg(args[0], c_style=c_style) if len(args) == 1 else None
             ),
         )
-    return current
+    return fold_additive_zero(current)
 
 
 def _rewrite_floor_arg(arg: str, *, c_style: bool) -> str:

@@ -48,6 +48,11 @@ class EmitterTarget(ABC):
     index_name: str = "index"
     entrypoint_prefix: str = "launch_"
     c_style_syntax: bool = False
+    # Elementwise ``a / b`` where ``b`` broadcasts along at least one tile axis
+    # computes one full-tile divide per element.  When the backend has cheap
+    # register broadcasts (tile languages do), emit ``a * (1 / b)`` instead so
+    # the division runs once per unique ``b`` lane and the tile only multiplies.
+    hoist_broadcast_reciprocal: bool = False
     vector_value_semantics: bool = False
     tir_value_semantics: bool = False
     native_block_matmul: bool = False
