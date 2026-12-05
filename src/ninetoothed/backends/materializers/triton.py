@@ -112,16 +112,44 @@ class TritonMaterializer(Materializer):
         )
 
 
+def _is_musa_runtime() -> bool:
+    try:
+        import torch
+
+        musa = getattr(torch, "musa", None)
+        if musa is not None and musa.is_available():
+            return True
+    except Exception:
+        pass
+    try:
+        from triton.runtime import driver
+
+        return getattr(driver.active.get_current_target(), "backend", None) == "musa"
+    except Exception:
+        return False
+
+
 def _ensure_c_compiler() -> None:
     if os.environ.get("CC"):
         return
 
-    candidates = (
-        shutil.which("cc"),
-        shutil.which("gcc"),
-        "/usr/bin/cc",
-        "/usr/bin/gcc",
-    )
+    if _is_musa_runtime():
+        # MUSA's musa.h and Triton mtgpu/driver.py launcher stubs use C++
+        # constructs (e.g. ``MUresult(status)``) inside ``main.c`` and must be
+        # compiled with a C++ compiler.
+        candidates = (
+            shutil.which("g++"),
+            shutil.which("c++"),
+            "/usr/bin/g++",
+            "/usr/bin/c++",
+        )
+    else:
+        candidates = (
+            shutil.which("cc"),
+            shutil.which("gcc"),
+            "/usr/bin/cc",
+            "/usr/bin/gcc",
+        )
 
     for candidate in candidates:
         if candidate is not None and Path(candidate).is_file():
@@ -176,15 +204,17 @@ def _materialize(compilation):
         )
         wrapped = tuner
     elif candidate_launches:
-        wrapped = _verified_runtime_launch(candidate_launches[0])
+        wrapped = _wrap_verified_triton_launch(candidate_launches[0])
     else:
-        wrapped = _verified_runtime_launch(
+        wrapped = _wrap_verified_triton_launch(
             _runtime_wrapper(
                 launch,
                 compilation.launch_abi,
                 specs=compilation.kernel.tensors,
                 device_types=runtime_device_types(compilation),
-                prepare_invocation=_triton_prepare_invocation(launch, kernel),
+                prepare_invocation=_triton_prepare_invocation(
+                    launch, kernel, compilation.launch_abi
+                ),
                 validate_bindings=validate_bindings,
             )
         )
@@ -231,12 +261,239 @@ def _candidate_launch(compilation, launch, kernel, candidate, validate_bindings)
         specs=compilation.kernel.tensors,
         device_types=runtime_device_types(compilation),
         binding_overrides=meta_values,
-        prepare_invocation=_triton_prepare_invocation(function, kernel),
+        prepare_invocation=_triton_prepare_invocation(
+            function, kernel, compilation.launch_abi
+        ),
         validate_bindings=validate_bindings,
     )
 
 
-def _triton_prepare_invocation(function, kernel):
+def _wrap_verified_triton_launch(launch):
+    from ninetoothed.backends.materializers._triton_fast_ext import wrap_dispatcher
+    from ninetoothed.compiler.runtime import _verified_runtime_launch
+
+    dispatcher_box = [None]
+
+    def on_fast_plan(plan):
+        dispatcher = dispatcher_box[0]
+        if dispatcher is not None:
+            dispatcher.set_plan(plan)
+
+    verified = _verified_runtime_launch(launch, on_fast_plan=on_fast_plan)
+    dispatcher = wrap_dispatcher(verified)
+
+    if dispatcher is not verified:
+        dispatcher_box[0] = dispatcher
+
+    return dispatcher
+
+
+class _LowLevelTritonLaunch:
+    """Issue a compiled Triton kernel without re-entering the JIT front end.
+
+    ``JITFunction.run`` rebinds every argument, recomputes the specialization
+    key and re-derives the grid on every launch.  That is roughly 20 us of
+    Python on this platform, several times the cost of a short kernel.  Once a
+    launch has been primed, the compiled kernel can be issued straight from the
+    call values: only tensors move between calls, and the device addresses are
+    read from the current call, so a freshly allocated output keeps working.
+    """
+
+    def __init__(self, kernel, grid, call, args, kwargs, call_ref, literal, abi=None):
+        self._kernel = kernel
+        self._grid = grid
+        self._call = call
+        self._args = args
+        self._kwargs = kwargs
+        self._call_ref = call_ref
+        self._literal = literal
+        self._abi = abi
+        self._invoke = None
+        self.fast_plan = None
+
+    def __call__(self, args, kwargs):
+        invoke = self._invoke
+
+        if invoke is not None:
+            return invoke(args, kwargs)
+
+        return self._prime(args, kwargs)
+
+    def _prime(self, args, kwargs):
+        compiled = self._call.invoke((), args, kwargs)
+
+        try:
+            self._invoke = self._build(compiled, args, kwargs)
+        except Exception:  # noqa: BLE001 - unsupported kernels keep the JIT path
+            if os.environ.get("NINETOOTHED_TRITON_FAST_DEBUG"):
+                import traceback
+
+                traceback.print_exc()
+            self._invoke = lambda call_args, call_kwargs: self._call.invoke(
+                (), call_args, call_kwargs
+            )
+
+        return None
+
+    def _build(self, compiled, args, kwargs):
+        import triton
+        from triton.runtime import driver
+
+        kernel = self._kernel
+
+        if not hasattr(compiled, "function") or not hasattr(compiled, "run"):
+            raise TypeError("Triton did not return a compiled kernel.")
+
+        knobs = getattr(triton, "knobs", None)
+        if knobs is not None:
+            enter_hook = knobs.runtime.launch_enter_hook
+            exit_hook = knobs.runtime.launch_exit_hook
+            if getattr(enter_hook, "calls", ()) or getattr(exit_hook, "calls", ()):
+                raise TypeError("Launch hooks require the Triton JIT path.")
+        else:
+            compiled_cls = getattr(kernel, "CompiledKernel", type(compiled))
+            if getattr(compiled_cls, "launch_enter_hook", None) is not None or (
+                getattr(compiled_cls, "launch_exit_hook", None) is not None
+            ):
+                raise TypeError("Launch hooks require the Triton JIT path.")
+
+        if getattr(kernel, "pre_run_hooks", None):
+            raise TypeError("Pre-run hooks require the Triton JIT path.")
+
+        used_globals = getattr(kernel, "used_global_vals", None)
+        if used_globals:
+            kernel_globals = getattr(getattr(kernel, "fn", None), "__globals__", None)
+            for _, (_, gdict) in used_globals.items():
+                mod_name = gdict.get("__name__", "") if isinstance(gdict, dict) else ""
+                if gdict is kernel_globals or mod_name.startswith(
+                    ("triton.", "_ninetoothed_")
+                ):
+                    continue
+                raise TypeError("Global value tracking requires the Triton JIT path.")
+
+        grid = self._grid
+
+        if callable(grid) or len(grid) == 0:
+            raise TypeError("A callable grid cannot be cached.")
+
+        device = driver.active.get_current_device()
+        resolved_args = [value.resolve((), args, kwargs) for value in self._args]
+        resolved_kwargs = {
+            name: value.resolve((), args, kwargs) for name, value in self._kwargs
+        }
+        device_caches = getattr(kernel, "device_caches", None)
+        if device_caches is not None:
+            entry = device_caches.get(device)
+            if entry is None:
+                raise TypeError("The primed device has no compiled kernel cache.")
+            binder = entry[4]
+            bound, _, _ = binder(*resolved_args, **resolved_kwargs)
+            launcher_uses_non_constexpr_only = False
+        else:
+            binder = getattr(kernel, "binder", None)
+            if binder is None:
+                raise TypeError("The primed kernel has no argument binder.")
+            bound = binder(*resolved_args, **resolved_kwargs)[0]
+            launcher_uses_non_constexpr_only = True
+
+        positional = self._args
+        keywords = dict(self._kwargs)
+        cursor = 0
+        template = []
+
+        # ``binder`` reports every kernel parameter in declaration order, so a
+        # call argument maps either by name (keyword) or by position.
+        for name in bound:
+            value = keywords.get(name)
+
+            if value is None:
+                if cursor >= len(positional):
+                    raise TypeError("Kernel argument binding is unsupported.")
+
+                value = positional[cursor]
+                cursor += 1
+            elif name not in keywords:
+                raise TypeError("Kernel argument binding is unsupported.")
+
+            if not isinstance(value, (self._call_ref, self._literal)):
+                raise TypeError("Kernel argument binding is unsupported.")
+
+            template.append(value)
+
+        if cursor != len(positional):
+            raise TypeError("Kernel argument binding is unsupported.")
+
+        # Constants are baked into the launcher, so they must agree exactly.
+        for value, bound_value in zip(template, bound.values()):
+            if isinstance(value, self._literal) and value.value != bound_value:
+                raise TypeError("Kernel specialization is not reproducible.")
+
+        # ``compiled.run`` is the driver launcher, whose signature is
+        # ``(gx, gy, gz, stream, function, packed_metadata, launch_metadata,
+        # enter_hook, exit_hook, *arguments)``.  In Triton 3.2 only non-constexpr
+        # parameters (those present in ``compiled.src.signature``) are passed.
+        launcher = compiled.run
+        namespace = {
+            "_launcher": launcher,
+            "_stream": functools.partial(driver.active.get_current_stream, device),
+            "_function": compiled.function,
+            "_packed": compiled.packed_metadata,
+            "_gx": int(grid[0]),
+            "_gy": int(grid[1]) if len(grid) > 1 else 1,
+            "_gz": int(grid[2]) if len(grid) > 2 else 1,
+        }
+        expressions = []
+        sig = getattr(getattr(compiled, "src", None), "signature", None)
+
+        for name, value in zip(bound.keys(), template):
+            if launcher_uses_non_constexpr_only and isinstance(sig, dict) and name not in sig:
+                continue
+            if isinstance(value, self._call_ref):
+                container = "_args" if value.kind == "positional" else "_kwargs"
+                expressions.append(f"{container}[{value.key!r}]")
+            else:
+                vname = f"_value_{len(namespace)}"
+                namespace[vname] = value.value
+                expressions.append(vname)
+
+        arguments = ", ".join(expressions)
+        tail = f", {arguments}" if arguments else ""
+        source = (
+            "def invoke(_args, _kwargs):\n"
+            "    _launcher(_gx, _gy, _gz, _stream(), _function, _packed, "
+            f"None, None, None{tail})\n"
+        )
+
+        exec(compile(source, "<ninetoothed-triton-fast-launch>", "exec"), namespace)
+
+        try:
+            from ninetoothed.backends.materializers._triton_fast_ext import (
+                build_fast_plan,
+            )
+
+            self.fast_plan = build_fast_plan(
+                compiled,
+                grid,
+                template,
+                bound,
+                args,
+                kwargs,
+                self._abi,
+                device,
+                self._call_ref,
+                self._literal,
+            )
+        except Exception:  # noqa: BLE001 - fall back cleanly to Python fast path
+            if os.environ.get("NINETOOTHED_TRITON_FAST_DEBUG"):
+                import traceback
+
+                traceback.print_exc()
+            self.fast_plan = None
+
+        return namespace["invoke"]
+
+
+def _triton_prepare_invocation(function, kernel, abi=None):
     from ninetoothed.compiler.runtime import _is_cacheable_runtime_literal
 
     if kernel is None:
@@ -289,7 +546,7 @@ def _triton_prepare_invocation(function, kernel):
         kwargs: tuple
 
         def invoke(self, values, args, kwargs):
-            self.function(
+            return self.function(
                 *(value.resolve(values, args, kwargs) for value in self.args),
                 **{
                     name: value.resolve(values, args, kwargs)
@@ -301,10 +558,13 @@ def _triton_prepare_invocation(function, kernel):
     class InvocationPlan:
         call: object
         requires_values: bool
+        fast: object = None
 
         def __call__(self, values, args, kwargs):
             if self.requires_values:
                 self.call.invoke(values, args, kwargs)
+            elif self.fast is not None:
+                self.fast(args, kwargs)
             else:
                 self.call(args, kwargs)
 
@@ -362,7 +622,7 @@ def _triton_prepare_invocation(function, kernel):
                 bound_kernel = kernel[grid]
 
                 def capture(*args, **kwargs):
-                    calls.append((bound_kernel, args, kwargs))
+                    calls.append((bound_kernel, args, kwargs, grid))
 
                 return capture
 
@@ -385,7 +645,7 @@ def _triton_prepare_invocation(function, kernel):
         if len(calls) != 1:
             return None
 
-        bound_kernel, args, kwargs = calls[0]
+        bound_kernel, args, kwargs, grid = calls[0]
         planned_args = tuple(
             plan_value(value, values, static_values, call_sources) for value in args
         )
@@ -416,8 +676,18 @@ def _triton_prepare_invocation(function, kernel):
             planned_call.args,
             planned_call.kwargs,
         )
+        fast = _LowLevelTritonLaunch(
+            kernel,
+            grid,
+            planned_call,
+            planned_args,
+            planned_kwargs,
+            CallRef,
+            Literal,
+            abi=abi,
+        )
 
-        return InvocationPlan(direct_call, False)
+        return InvocationPlan(direct_call, False, fast)
 
     return prepare
 
@@ -500,15 +770,65 @@ def _tuned_runtime_launch(
     from ninetoothed.compiler.runtime import (
         _arm_prepared_runtime_launch,
         _empty_launch,
+        _fast_meta_signature,
         _first_output,
         _public_values,
         _remember_verified_runtime_call,
+        _repeat_objects,
+        _repeat_objects_match,
+        _repeat_fast_match,
         _runtime_static_identity,
     )
+
+    from ninetoothed.backends.materializers._triton_fast_ext import wrap_dispatcher
 
     active_identity = None
     active = None
     prepared_calls = {}
+    # Steady-state repeat slot: the same argument objects with unchanged
+    # static metadata go straight to the primed low-level launch.
+    repeat = {"objects": None, "meta": None, "fast": None, "prepared": None}
+    dispatcher_box = [None]
+
+    def set_fast_plan(prepared):
+        dispatcher = dispatcher_box[0]
+        if dispatcher is None:
+            return
+        plan = (
+            getattr(getattr(getattr(prepared, "invocation_plan", None), "fast", None), "fast_plan", None)
+            if prepared is not None
+            else None
+        )
+        dispatcher.set_plan(plan)
+
+    def remember_repeat(args, kwargs, prepared):
+        fast = getattr(prepared, "fast", None) if prepared is not None else None
+
+        if kwargs or fast is None:
+            repeat["objects"] = None
+            repeat["meta"] = None
+            repeat["fast"] = None
+            repeat["prepared"] = None
+            set_fast_plan(None)
+
+            return
+
+        meta = _fast_meta_signature(args)
+
+        if meta is None:
+            repeat["objects"] = None
+            repeat["meta"] = None
+            repeat["fast"] = None
+            repeat["prepared"] = None
+            set_fast_plan(None)
+
+            return
+
+        repeat["objects"] = _repeat_objects(args)
+        repeat["meta"] = meta
+        repeat["fast"] = fast
+        repeat["prepared"] = prepared
+        set_fast_plan(prepared)
 
     def evict(identity, token):
         nonlocal active, active_identity
@@ -520,6 +840,7 @@ def _tuned_runtime_launch(
         if active is not None and active[2].cache_token is token:
             active = None
             active_identity = None
+            set_fast_plan(None)
 
     def activate(identity, entry):
         nonlocal active, active_identity
@@ -554,6 +875,17 @@ def _tuned_runtime_launch(
             return None
 
     def launch(*args, **kwargs):
+        fast = repeat["fast"]
+
+        if (
+            fast is not None
+            and not kwargs
+            and _repeat_fast_match(args, repeat["objects"], repeat["meta"])
+        ):
+            result = fast(args, kwargs)
+            set_fast_plan(repeat["prepared"])
+            return result
+
         active_snapshot = active
         active_identity_snapshot = active_identity
         identity = _runtime_static_identity(args, kwargs)
@@ -567,11 +899,15 @@ def _tuned_runtime_launch(
                 identity_verified=True,
             )
         ):
-            return active_snapshot[1]._ninetoothed_invoke_prepared(
-                active_snapshot[2],
+            prepared = active_snapshot[2]
+            result = active_snapshot[1]._ninetoothed_invoke_prepared(
+                prepared,
                 args,
                 kwargs,
             )
+            remember_repeat(args, kwargs, prepared)
+
+            return result
 
         cached = prepared_calls.get(identity)
 
@@ -583,8 +919,10 @@ def _tuned_runtime_launch(
             prepared_calls.pop(identity)
             prepared_calls[identity] = cached
             activate(identity, cached)
+            result = cached[1]._ninetoothed_invoke_prepared(cached[2], args, kwargs)
+            remember_repeat(args, kwargs, cached[2])
 
-            return cached[1]._ninetoothed_invoke_prepared(cached[2], args, kwargs)
+            return result
 
         public = _public_values(
             compilation.launch_abi,
@@ -597,6 +935,8 @@ def _tuned_runtime_launch(
         if _empty_launch(compilation.launch_abi, public):
             if validate_bindings is not None:
                 validate_bindings(public)
+
+            remember_repeat(args, kwargs, None)
 
             return _first_output(compilation.launch_abi, public)
 
@@ -626,12 +966,14 @@ def _tuned_runtime_launch(
                 )
             except Exception:  # noqa: BLE001
                 result = selected(*args, **kwargs)
+                remember_repeat(args, kwargs, None)
             else:
                 result = selected._ninetoothed_invoke_prepared(
                     prepared,
                     args,
                     kwargs,
                 )
+                remember_repeat(args, kwargs, prepared)
                 # The conservative alias fallback is independent of tuning.
                 # Its static signature can coincide with a disjoint call's,
                 # so leave the existing prepared winner in the cache.
@@ -648,9 +990,12 @@ def _tuned_runtime_launch(
             try:
                 prepared = selected._ninetoothed_prepare(args, kwargs, public=public)
             except Exception:  # noqa: BLE001
+                remember_repeat(args, kwargs, None)
+
                 return result
 
             remember_best_effort(identity, selection_key, selected, prepared)
+            remember_repeat(args, kwargs, prepared)
 
             return result
 
@@ -659,6 +1004,7 @@ def _tuned_runtime_launch(
         except Exception:  # noqa: BLE001
             result = selected(*args, **kwargs)
             record(selected)
+            remember_repeat(args, kwargs, None)
 
             return result
 
@@ -669,10 +1015,16 @@ def _tuned_runtime_launch(
         )
         record(selected)
         remember_best_effort(identity, selection_key, selected, prepared)
+        remember_repeat(args, kwargs, prepared)
 
         return result
 
-    return launch
+    dispatcher = wrap_dispatcher(launch)
+
+    if dispatcher is not launch:
+        dispatcher_box[0] = dispatcher
+
+    return dispatcher
 
 
 def _triton_specialization_key(compilation, args, kwargs):

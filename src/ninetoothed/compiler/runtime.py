@@ -260,7 +260,7 @@ def _materialize_lazy(compilation, *, output_dir=None, mode="jit") -> Handle:
             if _repeat_objects_match(args, repeat["objects"]) and (
                 fast_signature == repeat["signature"]
             ):
-                return repeated._launch(*args, **kwargs)
+                return getattr(repeated, "_launch", repeated)(*args, **kwargs)
 
         # A specialization depends only on static tensor metadata and literal
         # scalar values, not on tensor identity.  Cache the resolved handle by
@@ -969,6 +969,7 @@ class _PreparedRuntimeLaunch:
     empty: bool
     invoker: Callable[[Any, tuple, dict], Any]
     invocation_plan: Callable[[tuple, tuple, dict], Any] | None = None
+    fast: Callable[[tuple, dict], Any] | None = None
     cache_token: object | None = None
 
     @property
@@ -1104,6 +1105,58 @@ def _repeat_objects_match(args, stored):
     return True
 
 
+def _repeat_fast_match(args, stored, meta):
+    """Cheap check for the steady-state launch slot.
+
+    Identity is checked first, because it also implies that the shape, strides
+    and dtype are unchanged; only tensors that are *new objects* (a freshly
+    allocated output, typically) need their metadata compared.
+    """
+    if meta is None or len(args) != len(meta):
+        return False
+
+    if stored is None or len(stored) != len(args):
+        stored = ()
+
+    for index, value in enumerate(args):
+        if index < len(stored):
+            previous = stored[index]
+
+            if type(previous) is weakref.ReferenceType:
+                if previous() is value:
+                    continue
+            elif value is previous:
+                continue
+
+        expected = meta[index]
+
+        if type(value) is not expected[0]:
+            return False
+
+        if len(expected) == 2:
+            # Non-tensor call argument: only the literal value matters.
+            if _runtime_literal_key(value) != expected[1]:
+                return False
+
+            continue
+
+        if getattr(value, "dtype", None) is not expected[3]:
+            return False
+
+        if tuple(value.shape) != expected[1]:
+            return False
+
+        stride = getattr(value, "stride", None)
+
+        if (tuple(stride()) if stride is not None else None) != expected[2]:
+            return False
+
+        if getattr(value, "device", None) != expected[4]:
+            return False
+
+    return True
+
+
 
 def _fast_call_signature(args):
     """Cheap per-call signature for the repeat-invocation fast path.
@@ -1206,7 +1259,7 @@ def _arm_prepared_runtime_launch(prepared, callback, token):
     )
 
 
-def _verified_runtime_launch(launch):
+def _verified_runtime_launch(launch, *, on_fast_plan=None):
     active_identity = None
     active = None
     prepared_calls = {}
@@ -1215,7 +1268,22 @@ def _verified_runtime_launch(launch):
         "prepared": None,
         "meta": None,
         "rebind": None,
+        "fast": None,
     }
+
+    def publish_fast_plan(prepared):
+        if on_fast_plan is None:
+            return
+        plan = (
+            getattr(
+                getattr(getattr(prepared, "invocation_plan", None), "fast", None),
+                "fast_plan",
+                None,
+            )
+            if prepared is not None
+            else None
+        )
+        on_fast_plan(plan)
 
     def evict(identity, token):
         nonlocal active, active_identity
@@ -1227,6 +1295,7 @@ def _verified_runtime_launch(launch):
         if active is not None and active.cache_token is token:
             active = None
             active_identity = None
+            publish_fast_plan(None)
 
     def activate(identity, prepared):
         nonlocal active, active_identity
@@ -1253,6 +1322,8 @@ def _verified_runtime_launch(launch):
             repeat["prepared"] = None
             repeat["meta"] = None
             repeat["rebind"] = None
+            repeat["fast"] = None
+            publish_fast_plan(None)
 
             return
 
@@ -1261,6 +1332,8 @@ def _verified_runtime_launch(launch):
             repeat["prepared"] = None
             repeat["meta"] = None
             repeat["rebind"] = None
+            repeat["fast"] = None
+            publish_fast_plan(None)
 
             return
 
@@ -1270,6 +1343,7 @@ def _verified_runtime_launch(launch):
         # static metadata but a new device address.  When the invocation plan
         # can rebind pointers, such calls reuse the prepared launch as well.
         repeat["meta"] = _fast_meta_signature(args)
+        repeat["fast"] = prepared.fast if repeat["meta"] is not None else None
         repeat["rebind"] = None
         if (
             repeat["meta"] is not None
@@ -1278,9 +1352,20 @@ def _verified_runtime_launch(launch):
             and all(contract.scalar_value is None for contract in prepared.guard.positional)
         ):
             repeat["rebind"] = getattr(prepared.invocation_plan, "rebind", None)
+        publish_fast_plan(prepared if repeat["fast"] is not None else None)
 
     def verified(*args, **kwargs):
         prepared = repeat["prepared"]
+        fast = repeat["fast"]
+
+        if (
+            fast is not None
+            and not kwargs
+            and _repeat_fast_match(args, repeat["objects"], repeat["meta"])
+        ):
+            result = fast(args, kwargs)
+            publish_fast_plan(prepared)
+            return result
 
         if _FAST_DEBUG:
             print(
@@ -1503,6 +1588,20 @@ def _runtime_wrapper(
             guard = guard.without_tensor_identity()
             owner_refs = ()
 
+        fast = None
+        fast_launch = getattr(invocation_plan, "fast", None)
+
+        if fast_launch is not None:
+            # The backend primed a launch that only needs the tensors from the
+            # current call; finishing the call means returning the output the
+            # caller passed (or the value the launch produced).
+            def fast(args, kwargs):
+                result = fast_launch(args, kwargs)
+
+                if result is not None and not abi.outputs:
+                    return result
+                return _first_output_from_call(abi, args, kwargs)
+
         return _PreparedRuntimeLaunch(
             guard=guard,
             binding_plan=binding_plan,
@@ -1510,11 +1609,17 @@ def _runtime_wrapper(
             empty=False,
             invocation_plan=invocation_plan,
             invoker=invoke,
+            fast=fast,
         )
 
     def invoke(prepared, args, kwargs):
         if prepared.empty:
             return _first_output_from_call(abi, args, kwargs)
+
+        fast = prepared.fast
+
+        if fast is not None:
+            return fast(args, kwargs)
 
         invocation_plan = prepared.invocation_plan
         static_invocation = invocation_plan is not None and not getattr(
