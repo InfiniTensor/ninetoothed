@@ -206,19 +206,32 @@ def _row_geometry(context, source, width):
 
     row, lane, column = sympy.symbols("outer_index value_0 value_1", integer=True)
     symbols = {str(symbol): symbol for symbol in (row, lane, column)}
+    tile_rows = None
 
-    for name in (source,): 
+    for name in (source,):
         tensor = context.tensors[name]
         attrs = tensor.attrs or {}
         templates = attrs.get("access_templates", ())
+        application_shape = tuple(map(str, attrs.get("application_shape", ())))
 
         if (
             normalize_dtype(tensor.dtype) != "float32"
-            or tuple(attrs.get("application_shape", ())) != ("1", str(width))
+            or len(application_shape) != 2
+            or application_shape[1] != str(width)
+            or not application_shape[0].isdecimal()
             or tuple(attrs.get("layout_operations", ())) != ("tile",)
             or attrs.get("custom_tiling")
             or len(templates) != 1
         ):
+            return None
+
+        # A narrow row makes the application axis taller than one row: the
+        # outer index walks whole blocks of ``tile_rows`` rows and the lane
+        # stays inside the block.  The renderer below copies row-major slabs,
+        # so a wider block is laid out exactly like this.
+        if tile_rows is None:
+            tile_rows = int(application_shape[0])
+        elif int(application_shape[0]) != tile_rows:
             return None
 
         offsets = tuple(map(str, templates[0].get("offsets", ())))
@@ -229,7 +242,12 @@ def _row_geometry(context, source, width):
         except (TypeError, ValueError, SyntaxError, sympy.SympifyError):
             return None
 
-        if coordinates != (row + lane, column):
+        expected = (row * tile_rows + lane, column)
+
+        if len(coordinates) != len(expected) or any(
+            sympy.simplify(got - want) != 0
+            for got, want in zip(coordinates, expected)
+        ):
             return None
 
     return tuple(map(str, context.tensors[source].source_shape or ()))
