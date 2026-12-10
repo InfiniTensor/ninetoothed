@@ -2346,11 +2346,24 @@ SCALAR_BODY_PLACEHOLDER
             "reduce.sum", "arith.div", "arith.mul", "reduce.sum",
             "arith.div", "arith.mul", "arith.sub",
         ]
-        if opcodes[: len(fingerprint)] != fingerprint:
+        # `std`/`variance` centre the slab first and reduce the squares.  That
+        # is the same quantity written differently: sum((x-m)^2) expands to
+        # sum(x^2) - d*m^2, so both spellings share one code path.
+        centered_fingerprint = [
+            "reduce.sum", "arith.div", "tensor.view", "arith.sub",
+            "arith.mul", "reduce.sum", "arith.div",
+        ]
+        if opcodes[: len(fingerprint)] == fingerprint:
+            span = len(fingerprint)
+            is_centered = False
+        elif opcodes[: len(centered_fingerprint)] == centered_fingerprint:
+            span = len(centered_fingerprint)
+            is_centered = True
+        else:
             return None
 
         root = False
-        tail = opcodes[len(fingerprint):]
+        tail = opcodes[span:]
         if tail[:1] == ["math.sqrt"]:
             root = True
             tail = tail[1:]
@@ -2363,31 +2376,58 @@ SCALAR_BODY_PLACEHOLDER
         def result(op):
             return str(op.results[0].name)
 
-        sum1, div1, square, sum2, div2, mean_sq, difference = body_ops[:7]
         store = body_ops[-2] if len(context.outputs) == 2 else body_ops[-1]
-        source = str(sum1.operands[0]) if len(sum1.operands) == 1 else None
-        if source is None or source not in gm:
-            return None
-        if names(sum1)[0] != source or sum1.attrs.get("axis") != 1:
-            return None
-        if str(sum2.operands[0]) != result(square) or sum2.attrs.get("axis") != 1:
-            return None
-        if names(square) != [source, source]:
-            return None
-        if names(div1)[0] != result(sum1) or names(div2)[0] != result(sum2):
-            return None
-        if names(div1)[1] != names(div2)[1]:
-            return None
-        if names(mean_sq) != [result(div1), result(div1)]:
-            return None
-        if names(difference) != [result(div2), result(mean_sq)]:
-            return None
-        if root:
-            if str(body_ops[7].operands[0]) != result(difference):
+        if is_centered:
+            sum1, div1, mean_view, centered, square, sum2, div2 = body_ops[:7]
+            mean_sq = difference = None
+            source = str(sum1.operands[0]) if len(sum1.operands) == 1 else None
+            if source is None or source not in gm:
                 return None
-            stored = result(body_ops[7])
+            if names(sum1)[0] != source or sum1.attrs.get("axis") != 1:
+                return None
+            if str(mean_view.operands[0]) != result(div1):
+                return None
+            if names(centered) != [source, result(mean_view)]:
+                return None
+            if names(square) != [result(centered), result(centered)]:
+                return None
+            if str(sum2.operands[0]) != result(square) or sum2.attrs.get("axis") != 1:
+                return None
+            if names(div1)[0] != result(sum1) or names(div2)[0] != result(sum2):
+                return None
+            if names(div1)[1] != names(div2)[1]:
+                return None
+            if root:
+                if str(body_ops[span].operands[0]) != result(div2):
+                    return None
+                stored = result(body_ops[span])
+            else:
+                stored = result(div2)
         else:
-            stored = result(difference)
+            sum1, div1, square, sum2, div2, mean_sq, difference = body_ops[:7]
+            source = str(sum1.operands[0]) if len(sum1.operands) == 1 else None
+            if source is None or source not in gm:
+                return None
+            if names(sum1)[0] != source or sum1.attrs.get("axis") != 1:
+                return None
+            if str(sum2.operands[0]) != result(square) or sum2.attrs.get("axis") != 1:
+                return None
+            if names(square) != [source, source]:
+                return None
+            if names(div1)[0] != result(sum1) or names(div2)[0] != result(sum2):
+                return None
+            if names(div1)[1] != names(div2)[1]:
+                return None
+            if names(mean_sq) != [result(div1), result(div1)]:
+                return None
+            if names(difference) != [result(div2), result(mean_sq)]:
+                return None
+            if root:
+                if str(body_ops[span].operands[0]) != result(difference):
+                    return None
+                stored = result(body_ops[span])
+            else:
+                stored = result(difference)
         target = str(store.operands[1])
         if str(store.operands[0]) != stored or store.attrs.get("target") != target:
             return None
@@ -2522,6 +2562,500 @@ if (({guard}) && ({total}) == ({rows}) && ({app_shape[1]}) == {width}
         nt_y = nt_qy.DeQue<float>();
         AscendC::DataCopyPad(nt_go[nt_row], nt_y,
             AscendC::DataCopyExtParams{{1, (uint32_t)(nt_count * sizeof(float)), 0, 0, 0}});
+        nt_qy.FreeTensor(nt_y);
+    }}
+}} else {{
+SCALAR_BODY_PLACEHOLDER
+}}"""
+
+    @staticmethod
+    def _row_normalize_plan(context, gm, total):
+        """Lower ``(x - mean) * rsqrt(var + eps)`` over whole rows.
+
+        ``group_norm``/``instance_norm`` reduce each row to a mean and a
+        variance and then normalise the same row.  Both statistics come from
+        one slab load, and the per-row scalars are read back out of UB one at
+        a time: 910B has no single instruction that splats one lane across a
+        whole repeat, but ``LocalTensor::operator[]`` yields a sub-view, so a
+        row-local ``Adds``/``Muls`` pair does the job.
+        """
+        program = context.kernel.ssa
+        if program is None or len(program.blocks) != 1:
+            return None
+
+        operations = program.blocks[0].operations
+        if any(op.regions for op in operations):
+            return None
+        if len(context.outputs) != 1:
+            return None
+
+        body_ops = [
+            op for op in operations
+            if op.opcode not in {"arith.constant", "dtype.constant", "tensor.view"}
+        ]
+        opcodes = [op.opcode for op in body_ops]
+        fingerprint = [
+            "reduce.sum", "arith.div", "arith.mul", "reduce.sum", "arith.div",
+            "arith.mul", "arith.sub", "arith.sub", "arith.add", "math.rsqrt",
+            "arith.mul", "mem.store",
+        ]
+        if opcodes != fingerprint:
+            return None
+
+        def names(op):
+            return [str(value) for value in op.operands]
+
+        def result(op):
+            return str(op.results[0].name)
+
+        # ``mean[:, None]`` and ``var[:, None]`` reach the arithmetic through
+        # ``tensor.view``, so an operand may name a reshaped alias.
+        views = {
+            str(op.results[0].name): str(op.operands[0])
+            for op in operations
+            if op.opcode in {"tensor.view", "tensor.reshape"} and op.results
+        }
+
+        def resolve(name):
+            seen = set()
+            while name in views and name not in seen:
+                seen.add(name)
+                name = views[name]
+            return name
+
+        (sum1, div1, square, sum2, div2, mean_sq, difference,
+         centered, shifted, root, product, store) = body_ops
+
+        source = names(sum1)[0] if len(sum1.operands) == 1 else None
+        if source is None or source not in gm or sum1.attrs.get("axis") != 2:
+            return None
+        if names(square) != [source, source]:
+            return None
+        if str(sum2.operands[0]) != result(square) or sum2.attrs.get("axis") != 2:
+            return None
+        if names(div1)[0] != result(sum1) or names(div2)[0] != result(sum2):
+            return None
+        if names(div1)[1] != names(div2)[1]:
+            return None
+        if names(mean_sq) != [result(div1), result(div1)]:
+            return None
+        if names(difference) != [result(div2), result(mean_sq)]:
+            return None
+        center_names = names(centered)
+        if len(center_names) != 2 or center_names[0] != source:
+            return None
+        if resolve(center_names[1]) != result(div1):
+            return None
+        add_names = names(shifted)
+        if len(add_names) != 2:
+            return None
+        if resolve(add_names[0]) == result(difference):
+            epsilon_name = add_names[1]
+        elif resolve(add_names[1]) == result(difference):
+            epsilon_name = add_names[0]
+        else:
+            return None
+        if str(root.operands[0]) != result(shifted):
+            return None
+        if names(product) != [result(centered), result(root)]:
+            return None
+
+        target = str(store.operands[1])
+        if str(store.operands[0]) != result(product):
+            return None
+        if store.attrs.get("target") != target or target not in gm or target == source:
+            return None
+
+        literal = {
+            str(op.results[0].name): op.attrs.get("value")
+            for op in operations
+            if op.opcode in {"arith.constant", "dtype.constant"} and op.results
+        }
+        # ``dim`` is usually a scalar kernel argument rather than a folded
+        # constant, so the reciprocal becomes a runtime expression.
+        divisor_name = names(div1)[1]
+        if divisor_name in literal:
+            try:
+                scale = f"{1.0 / float(literal[divisor_name]):.10g}f"
+            except (TypeError, ValueError, ZeroDivisionError):
+                return None
+        elif divisor_name.isidentifier():
+            scale = f"(1.0f / (float)({divisor_name}))"
+        else:
+            return None
+        try:
+            epsilon = float(literal[epsilon_name])
+        except (KeyError, TypeError, ValueError):
+            return None
+
+        tensor_infos = dict(context.tensors)
+        source_info = tensor_infos[source]
+        target_info = tensor_infos[target]
+        if _normalize_dtype(source_info.dtype) != "float32":
+            return None
+        if _normalize_dtype(target_info.dtype) != "float32":
+            return None
+
+        input_shape = source_info.source_shape or source_info.shape
+        output_shape = target_info.source_shape or target_info.shape
+        if len(input_shape) != 3 or len(output_shape) != 3:
+            return None
+        if tuple(map(str, input_shape)) != tuple(map(str, output_shape)):
+            return None
+        width = str(input_shape[2])
+        if not width.isdecimal() or int(width) != 64:
+            return None
+        width = 64
+
+        attrs = source_info.attrs or {}
+        app_shape = tuple(map(str, attrs.get("application_shape", ())))
+        if app_shape != ("1", "1", str(width)):
+            return None
+        if tuple(attrs.get("layout_operations", ())) != ("tile",):
+            return None
+        leading = (str(input_shape[0]), str(input_shape[1]))
+        if not all(value.isdecimal() for value in leading):
+            return None
+        rows = str(int(leading[0]) * int(leading[1]))
+
+        guard = dense_staging_memory_guard(context, (source,), (target,))
+        if guard == "false":
+            return None
+
+        stride = width // 8
+        ub_budget = 176 * 1024
+        # Three slabs (input, squares, output) plus four scalar vectors.
+        batch = min(248, (ub_budget - 12 * 31) // (3 * width * 4 + 4 * 4))
+        if batch < 1:
+            return None
+        context.scheduled_metadata["ascendc_vector_tile"] = 1
+
+        return f"""const int64_t nt_block_total = (int64_t)GetBlockNum();
+const int64_t nt_rows = ({total}) / {width};
+const int64_t nt_units = (nt_rows + 31) / 32;
+const int64_t nt_chunk = ((nt_units + nt_block_total - 1) / nt_block_total) * 32;
+const int64_t nt_begin = (int64_t)GetBlockIdx() * nt_chunk;
+const int64_t nt_end = nt_begin + nt_chunk < nt_rows ? nt_begin + nt_chunk : nt_rows;
+if (({guard}) && ({total}) % {width} == 0 && nt_rows == ({rows}) && ({app_shape[2]}) == {width}
+    && ((uintptr_t){gm[source]} % 32ULL) == 0
+    && ((uintptr_t){gm[target]} % 32ULL) == 0) {{
+    AscendC::TPipe pipe;
+    AscendC::TQue<AscendC::TPosition::VECIN, 1> nt_qx;
+    AscendC::TQue<AscendC::TPosition::VECOUT, 1> nt_qo;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> nt_sq, nt_s1, nt_s2, nt_one;
+    pipe.InitBuffer(nt_qx, 1, {batch * width} * sizeof(float));
+    pipe.InitBuffer(nt_qo, 1, {batch * width} * sizeof(float));
+    pipe.InitBuffer(nt_sq, {batch * width} * sizeof(float));
+    pipe.InitBuffer(nt_s1, {batch} * sizeof(float));
+    pipe.InitBuffer(nt_s2, {batch} * sizeof(float));
+    pipe.InitBuffer(nt_one, {batch} * sizeof(float));
+    AscendC::GlobalTensor<float> nt_gx, nt_go;
+    nt_gx.SetGlobalBuffer((__gm__ float*)({gm[source]}), nt_rows * {width});
+    nt_go.SetGlobalBuffer((__gm__ float*)({gm[target]}), nt_rows * {width});
+    auto nt_square = nt_sq.Get<float>();
+    auto nt_mean = nt_s1.Get<float>();
+    auto nt_var = nt_s2.Get<float>();
+    auto nt_ones = nt_one.Get<float>();
+    AscendC::Duplicate(nt_ones, 1.0f, {batch});
+    for (int64_t nt_row = nt_begin; nt_row < nt_end; nt_row += {batch}) {{
+        const int64_t nt_count = (nt_row + {batch} <= nt_end) ? {batch} : (nt_end - nt_row);
+        auto nt_x = nt_qx.AllocTensor<float>();
+        AscendC::DataCopy(nt_x, nt_gx[nt_row * {width}], nt_count * {width});
+        nt_qx.EnQue(nt_x);
+        nt_x = nt_qx.DeQue<float>();
+        AscendC::Mul(nt_square, nt_x, nt_x, nt_count * {width});
+        AscendC::WholeReduceSum(nt_mean, nt_x, {width}, (int32_t)nt_count, 1, 1, {stride});
+        AscendC::WholeReduceSum(nt_var, nt_square, {width}, (int32_t)nt_count, 1, 1, {stride});
+        AscendC::Muls(nt_mean, nt_mean, {scale}, nt_count);
+        AscendC::Muls(nt_var, nt_var, {scale}, nt_count);
+        AscendC::Mul(nt_square, nt_mean, nt_mean, nt_count);
+        AscendC::Sub(nt_var, nt_var, nt_square, nt_count);
+        AscendC::Adds(nt_var, nt_var, {epsilon:.10g}f, nt_count);
+        AscendC::Sqrt(nt_square, nt_var, nt_count);
+        AscendC::Div(nt_var, nt_ones, nt_square, nt_count);
+        // The statistics were just written by the vector pipe; the scalar
+        // read-out below has to wait for them.
+        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+        auto nt_y = nt_qo.AllocTensor<float>();
+        for (int64_t nt_i = 0; nt_i < nt_count; ++nt_i) {{
+            const float nt_m = nt_mean.GetValue((int32_t)nt_i);
+            const float nt_s = nt_var.GetValue((int32_t)nt_i);
+            AscendC::Adds(nt_y[nt_i * {width}], nt_x[nt_i * {width}], -nt_m, {width});
+            AscendC::Muls(nt_y[nt_i * {width}], nt_y[nt_i * {width}], nt_s, {width});
+        }}
+        nt_qx.FreeTensor(nt_x);
+        nt_qo.EnQue(nt_y);
+        nt_y = nt_qo.DeQue<float>();
+        AscendC::DataCopyPad(nt_go[nt_row * {width}], nt_y,
+            AscendC::DataCopyExtParams{{1, (uint32_t)(nt_count * {width} * sizeof(float)), 0, 0, 0}});
+        nt_qo.FreeTensor(nt_y);
+    }}
+}} else {{
+SCALAR_BODY_PLACEHOLDER
+}}"""
+
+    @staticmethod
+    def _row_affine_norm_plan(context, gm, total):
+        """Lower ``(x - mean) * rsqrt(var + eps) * w + b`` over whole rows.
+
+        ``layer_norm`` keeps its statistics per row but applies a per-column
+        weight and bias, so the affine tail is a plain elementwise op over the
+        full slab.  Only the two scalars vary per row, and those are read back
+        from UB one row at a time.
+        """
+        program = context.kernel.ssa
+        if program is None or len(program.blocks) != 1:
+            return None
+
+        operations = program.blocks[0].operations
+        if any(op.regions for op in operations):
+            return None
+        if len(context.outputs) != 1:
+            return None
+
+        transparent = {
+            "arith.constant", "dtype.constant",
+            "tensor.view", "tensor.reshape", "tensor.cast",
+        }
+        body_ops = [op for op in operations if op.opcode not in transparent]
+        opcodes = [op.opcode for op in body_ops]
+        fingerprint = [
+            "reduce.sum", "arith.div", "arith.sub", "arith.mul",
+            "reduce.sum", "arith.div", "arith.add", "math.rsqrt",
+            "arith.mul", "arith.mul", "arith.add", "mem.store",
+        ]
+        if opcodes != fingerprint:
+            return None
+
+        def names(op):
+            return [str(value) for value in op.operands]
+
+        def result(op):
+            return str(op.results[0].name)
+
+        # View/cast nodes are shape- and type-only, so every operand reference
+        # is resolved through them before it is compared.
+        aliases = {
+            str(op.results[0].name): str(op.operands[0])
+            for op in operations
+            if op.opcode in {"tensor.view", "tensor.reshape", "tensor.cast"} and op.results
+        }
+
+        def resolve(name):
+            seen = set()
+            while name in aliases and name not in seen:
+                seen.add(name)
+                name = aliases[name]
+            return name
+
+        (sum1, div1, centered, square, sum2, div2,
+         shifted, root, product, scaled, biased, store) = body_ops
+
+        source = resolve(names(sum1)[0]) if len(sum1.operands) == 1 else None
+        if source is None or source not in gm or sum1.attrs.get("axis") != 1:
+            return None
+        if names(square) != [result(centered), result(centered)]:
+            return None
+        if names(centered)[0] != names(sum1)[0]:
+            return None
+        if resolve(names(centered)[1]) != result(div1):
+            return None
+        if str(sum2.operands[0]) != result(square) or sum2.attrs.get("axis") != 1:
+            return None
+        if names(div1)[0] != result(sum1) or names(div2)[0] != result(sum2):
+            return None
+        if names(div1)[1] != names(div2)[1]:
+            return None
+
+        shift_names = names(shifted)
+        if len(shift_names) != 2:
+            return None
+        if resolve(shift_names[0]) == result(div2):
+            epsilon_name = shift_names[1]
+        elif resolve(shift_names[1]) == result(div2):
+            epsilon_name = shift_names[0]
+        else:
+            return None
+        if str(root.operands[0]) != result(shifted):
+            return None
+
+        product_names = names(product)
+        if result(centered) in product_names and result(root) in product_names:
+            pass
+        else:
+            return None
+
+        scale_names = names(scaled)
+        weight = None
+        for candidate in scale_names:
+            if resolve(candidate) in gm and resolve(candidate) != source:
+                weight = resolve(candidate)
+        if weight is None or result(product) not in scale_names:
+            return None
+
+        bias_names = names(biased)
+        bias = None
+        for candidate in bias_names:
+            if resolve(candidate) in gm and resolve(candidate) not in (source, weight):
+                bias = resolve(candidate)
+        if bias is None or result(scaled) not in bias_names:
+            return None
+
+        target = str(store.operands[1])
+        if str(store.operands[0]) != result(biased):
+            return None
+        if store.attrs.get("target") != target or target not in gm:
+            return None
+        if target in (source, weight, bias):
+            return None
+
+        literal = {
+            str(op.results[0].name): op.attrs.get("value")
+            for op in operations
+            if op.opcode in {"arith.constant", "dtype.constant"} and op.results
+        }
+        tensor_infos = dict(context.tensors)
+
+        divisor_name = names(div1)[1]
+        if divisor_name in literal:
+            try:
+                scale = f"{1.0 / float(literal[divisor_name]):.10g}f"
+            except (TypeError, ValueError, ZeroDivisionError):
+                return None
+        else:
+            divisor = tensor_infos.get(divisor_name)
+            raw = (getattr(divisor, "attrs", None) or {}).get("constexpr_value")
+            if raw is not None:
+                try:
+                    scale = f"{1.0 / float(raw):.10g}f"
+                except (TypeError, ValueError, ZeroDivisionError):
+                    return None
+            elif divisor_name.isidentifier():
+                scale = f"(1.0f / (float)({divisor_name}))"
+            else:
+                return None
+        try:
+            epsilon = float(literal[epsilon_name])
+        except (KeyError, TypeError, ValueError):
+            return None
+
+        source_info = tensor_infos[source]
+        target_info = tensor_infos[target]
+        weight_info = tensor_infos[weight]
+        bias_info = tensor_infos[bias]
+        for info in (source_info, target_info, weight_info, bias_info):
+            if _normalize_dtype(info.dtype) != "float32":
+                return None
+
+        input_shape = source_info.source_shape or source_info.shape
+        output_shape = target_info.source_shape or target_info.shape
+        if len(input_shape) != 2 or len(output_shape) != 2:
+            return None
+        rows, width = (str(value) for value in input_shape)
+        if not width.isdecimal() or not rows.isdecimal():
+            return None
+        # The output shape is often still symbolic here, so only the trailing
+        # extent is compared against the input.
+        if str(output_shape[1]) != width:
+            return None
+        width = int(width)
+        if width <= 0 or width % 8 or width > 64:
+            return None
+        rows = int(rows)
+
+        if len(weight_info.source_shape or weight_info.shape) != 1:
+            return None
+        if len(bias_info.source_shape or bias_info.shape) != 1:
+            return None
+
+        attrs = source_info.attrs or {}
+        app_shape = tuple(map(str, attrs.get("application_shape", ())))
+        if app_shape != ("1", str(width)):
+            return None
+        if tuple(attrs.get("layout_operations", ())) != ("tile",):
+            return None
+
+        guard = dense_staging_memory_guard(context, (source,), (target,))
+        if guard == "false":
+            return None
+
+        stride = width // 8
+        ub_budget = 176 * 1024
+        batch = min(248, (ub_budget - 16 * 31) // (3 * width * 4 + 4 * 4))
+        if batch < 1:
+            return None
+        context.scheduled_metadata["ascendc_vector_tile"] = 1
+
+        return f"""const int64_t nt_block_total = (int64_t)GetBlockNum();
+const int64_t nt_rows = ({total}) / {width};
+const int64_t nt_units = (({rows}) + 31) / 32;
+const int64_t nt_chunk = ((nt_units + nt_block_total - 1) / nt_block_total) * 32;
+const int64_t nt_begin = (int64_t)GetBlockIdx() * nt_chunk;
+const int64_t nt_end = nt_begin + nt_chunk < ({rows}) ? nt_begin + nt_chunk : ({rows});
+if (({guard}) && ({total}) % {width} == 0 && nt_rows == ({rows}) && ({app_shape[1]}) == {width}
+    && ((uintptr_t){gm[source]} % 32ULL) == 0
+    && ((uintptr_t){gm[target]} % 32ULL) == 0
+    && ((uintptr_t){gm[weight]} % 32ULL) == 0
+    && ((uintptr_t){gm[bias]} % 32ULL) == 0) {{
+    AscendC::TPipe pipe;
+    AscendC::TQue<AscendC::TPosition::VECIN, 1> nt_qx;
+    AscendC::TQue<AscendC::TPosition::VECOUT, 1> nt_qy;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> nt_sq, nt_s1, nt_s2, nt_one, nt_w, nt_b;
+    pipe.InitBuffer(nt_qx, 1, {batch * width} * sizeof(float));
+    pipe.InitBuffer(nt_qy, 1, {batch * width} * sizeof(float));
+    pipe.InitBuffer(nt_sq, {batch * width} * sizeof(float));
+    pipe.InitBuffer(nt_s1, {batch} * sizeof(float));
+    pipe.InitBuffer(nt_s2, {batch} * sizeof(float));
+    pipe.InitBuffer(nt_one, {batch} * sizeof(float));
+    pipe.InitBuffer(nt_w, {width} * sizeof(float));
+    pipe.InitBuffer(nt_b, {width} * sizeof(float));
+    AscendC::GlobalTensor<float> nt_gx, nt_go, nt_gw, nt_gb;
+    nt_gx.SetGlobalBuffer((__gm__ float*)({gm[source]}), ({rows}) * {width});
+    nt_go.SetGlobalBuffer((__gm__ float*)({gm[target]}), {rows} * {width});
+    nt_gw.SetGlobalBuffer((__gm__ float*)({gm[weight]}), {width});
+    nt_gb.SetGlobalBuffer((__gm__ float*)({gm[bias]}), {width});
+    auto nt_square = nt_sq.Get<float>();
+    auto nt_mean = nt_s1.Get<float>();
+    auto nt_var = nt_s2.Get<float>();
+    auto nt_ones = nt_one.Get<float>();
+    auto nt_wv = nt_w.Get<float>();
+    auto nt_bv = nt_b.Get<float>();
+    AscendC::Duplicate(nt_ones, 1.0f, {batch});
+    AscendC::DataCopy(nt_wv, nt_gw, {width});
+    AscendC::DataCopy(nt_bv, nt_gb, {width});
+    for (int64_t nt_row = nt_begin; nt_row < nt_end; nt_row += {batch}) {{
+        const int64_t nt_count = (nt_row + {batch} <= nt_end) ? {batch} : (nt_end - nt_row);
+        auto nt_x = nt_qx.AllocTensor<float>();
+        AscendC::DataCopy(nt_x, nt_gx[nt_row * {width}], nt_count * {width});
+        nt_qx.EnQue(nt_x);
+        nt_x = nt_qx.DeQue<float>();
+        AscendC::Mul(nt_square, nt_x, nt_x, nt_count * {width});
+        AscendC::WholeReduceSum(nt_mean, nt_x, {width}, (int32_t)nt_count, 1, 1, {stride});
+        AscendC::WholeReduceSum(nt_var, nt_square, {width}, (int32_t)nt_count, 1, 1, {stride});
+        AscendC::Muls(nt_mean, nt_mean, {scale}, nt_count);
+        AscendC::Muls(nt_var, nt_var, {scale}, nt_count);
+        AscendC::Mul(nt_square, nt_mean, nt_mean, nt_count);
+        AscendC::Sub(nt_var, nt_var, nt_square, nt_count);
+        AscendC::Adds(nt_var, nt_var, {epsilon:.10g}f, nt_count);
+        AscendC::Sqrt(nt_square, nt_var, nt_count);
+        AscendC::Div(nt_var, nt_ones, nt_square, nt_count);
+        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+        auto nt_y = nt_qy.AllocTensor<float>();
+        for (int64_t nt_i = 0; nt_i < nt_count; ++nt_i) {{
+            const float nt_m = nt_mean.GetValue((int32_t)nt_i);
+            const float nt_s = nt_var.GetValue((int32_t)nt_i);
+            AscendC::Adds(nt_y[nt_i * {width}], nt_x[nt_i * {width}], -nt_m, {width});
+            AscendC::Muls(nt_y[nt_i * {width}], nt_y[nt_i * {width}], nt_s, {width});
+            AscendC::Mul(nt_y[nt_i * {width}], nt_y[nt_i * {width}], nt_wv, {width});
+            AscendC::Add(nt_y[nt_i * {width}], nt_y[nt_i * {width}], nt_bv, {width});
+        }}
+        nt_qx.FreeTensor(nt_x);
+        nt_qy.EnQue(nt_y);
+        nt_y = nt_qy.DeQue<float>();
+        AscendC::DataCopyPad(nt_go[nt_row * {width}], nt_y,
+            AscendC::DataCopyExtParams{{1, (uint32_t)(nt_count * {width} * sizeof(float)), 0, 0, 0}});
         nt_qy.FreeTensor(nt_y);
     }}
 }} else {{
@@ -2690,6 +3224,24 @@ SCALAR_BODY_PLACEHOLDER
             if cube_body is not None or row_reduce_body is not None
             else self._row_variance_plan(context, gm, total)
         )
+        normalize_body = (
+            None
+            if cube_body is not None or row_reduce_body is not None
+            else self._row_normalize_plan(context, gm, total)
+        )
+        affine_norm_body = (
+            None
+            if cube_body is not None or row_reduce_body is not None
+            else self._row_affine_norm_plan(context, gm, total)
+        )
+        if affine_norm_body is not None:
+            row_reduce_body = affine_norm_body
+            vector_body = None
+            selected = None
+        if normalize_body is not None:
+            row_reduce_body = normalize_body
+            vector_body = None
+            selected = None
         if variance_body is not None:
             row_reduce_body = variance_body
             # Both the registered scalar tile plan and the generic elementwise
