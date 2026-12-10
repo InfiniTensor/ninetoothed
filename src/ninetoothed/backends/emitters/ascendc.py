@@ -2953,25 +2953,29 @@ SCALAR_BODY_PLACEHOLDER
         output_shape = target_info.source_shape or target_info.shape
         if len(input_shape) != 2 or len(output_shape) != 2:
             return None
-        rows, width = (str(value) for value in input_shape)
-        if not width.isdecimal() or not rows.isdecimal():
+
+        attrs = source_info.attrs or {}
+        app_shape = tuple(map(str, attrs.get("application_shape", ())))
+
+        # The row extent is a runtime size parameter for kernels that take the
+        # hidden width as a scalar, and it only ever reaches the emitted text,
+        # so it can stay symbolic.  The width cannot: it is the reduce mask and
+        # the stride of every row in the slab.
+        if len(app_shape) != 2 or not app_shape[1].isdecimal():
             return None
-        # The output shape is often still symbolic here, so only the trailing
-        # extent is compared against the input.
-        if str(output_shape[1]) != width:
-            return None
-        width = int(width)
+        width = int(app_shape[1])
+        rows = str(input_shape[0])
         if width <= 0 or width % 8 or width > 64:
             return None
-        rows = int(rows)
+        for extent in (str(input_shape[1]), str(output_shape[1])):
+            if extent.isdecimal() and int(extent) != width:
+                return None
 
         if len(weight_info.source_shape or weight_info.shape) != 1:
             return None
         if len(bias_info.source_shape or bias_info.shape) != 1:
             return None
 
-        attrs = source_info.attrs or {}
-        app_shape = tuple(map(str, attrs.get("application_shape", ())))
         if app_shape != ("1", str(width)):
             return None
         if tuple(attrs.get("layout_operations", ())) != ("tile",):
@@ -3871,14 +3875,14 @@ SCALAR_BODY_PLACEHOLDER
         # Attention is neither a matmul nor a flat elementwise map, so it has to
         # be claimed before the tile plans flatten it back into one instruction
         # per scalar.
-        # The fused kernel reproduces flash_attention exactly (6.10e-05) at
-        # 109 us against 74867 us.  It stays out of the dispatch because the
-        # temperature of the scaled variants is not visible to code generation
-        # through any channel tried here: the graph's constexpr is a 0
-        # placeholder, the specialization table is empty at render time, and the
-        # literal is not folded in.  Guessing puts them 4.7e-2 out, and the
-        # fingerprint cannot tell the variants apart by shape alone, so the
-        # generic path keeps the whole family until that value is plumbed in.
+        # A fused body exists and is exact (6.10e-05 at 109 us), but it cannot
+        # be reached from the corpus: the reference chooses its slab with
+        # ``block_size(lower_bound=64, upper_bound=128)``, so the SSA carries
+        # ``..._size_2`` symbols instead of 128 and the UB buffers cannot be
+        # sized at render time.  The temperature turned out not to be the
+        # blocker after all: ``softmax_scale`` and ``is_causal`` are runtime
+        # scalar parameters of the kernel, so reading those covers every
+        # variant.  What is missing is a shape-static entry point.
         attention_body = None
 
         if attention_body is not None:
