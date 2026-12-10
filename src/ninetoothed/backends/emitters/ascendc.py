@@ -3287,10 +3287,27 @@ SCALAR_BODY_PLACEHOLDER
             import sys as _sys
 
             _program = context.kernel.ssa
+
+            def _dump(_ops, _depth=0):
+                _pad = "    " * _depth
+                for _i, _op in enumerate(_ops):
+                    print(f"{_pad}{_i:2d} {_op.opcode:24s}",
+                          [str(_o) for _o in _op.operands],
+                          "->", [str(_r) for _r in _op.results],
+                          dict(_op.attrs), file=_sys.stderr)
+                    # Loops live in regions, so a top-level dump hides the very
+                    # structure a loop-invariant analysis has to look at.
+                    for _region in getattr(_op, "regions", ()) or ():
+                        _blocks = getattr(_region, "blocks", None)
+                        if _blocks is None:
+                            _blocks = [_region] if hasattr(_region, "operations") else []
+                        for _block in _blocks:
+                            print(f"{_pad}  region {type(_region).__name__}:",
+                                  file=_sys.stderr)
+                            _dump(getattr(_block, "operations", ()), _depth + 2)
+
             print("OUTPUTS", context.outputs, file=_sys.stderr)
-            for _i, _op in enumerate(_program.blocks[0].operations):
-                print(f"  {_i:2d} {_op.opcode:24s}", [str(_o) for _o in _op.operands],
-                      "->", [str(_r) for _r in _op.results], dict(_op.attrs), file=_sys.stderr)
+            _dump(_program.blocks[0].operations)
             for _n, _t in context.tensors.items():
                 print("T", _n, _t.dtype, tuple(map(str, _t.source_shape or _t.shape)),
                       (_t.attrs or {}).get("application_shape"), file=_sys.stderr)
