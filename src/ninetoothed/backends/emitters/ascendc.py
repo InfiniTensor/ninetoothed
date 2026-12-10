@@ -3342,6 +3342,16 @@ SCALAR_BODY_PLACEHOLDER
                     *half_storage.values(),
                 )
 
+        workspace_bytes = int(
+            context.scheduled_metadata.get("ascendc_workspace_bytes", 0) or 0
+        )
+        # A kernel that needs scratch device memory cannot receive it through
+        # its pointer parameters without widening the launch signature, and
+        # every op shares one ctypes binding on the runtime side.  Riding the
+        # same device-side block the pointers already use keeps that signature
+        # untouched.
+        arg_block_enabled = _use_arg_block() or workspace_bytes > 0
+
         parameters = (
             ["GM_ADDR nt_args_gm"]
             + [
@@ -3349,7 +3359,7 @@ SCALAR_BODY_PLACEHOLDER
                 for name in names
                 if name not in gm
             ]
-            if _use_arg_block()
+            if arg_block_enabled
             else [
                 f"GM_ADDR {gm[name]}"
                 if name in gm
@@ -3385,7 +3395,7 @@ SCALAR_BODY_PLACEHOLDER
         # pointer arguments changed costs ~35 us.  The block address below is
         # constant, so the runtime sees the same arguments on every call while
         # the actual pointers travel through a small device buffer.
-        use_arg_block = _use_arg_block() and bool(gm)
+        use_arg_block = arg_block_enabled and bool(gm)
         arg_block_slots = 0
 
         if use_arg_block and gm:
@@ -3396,6 +3406,12 @@ SCALAR_BODY_PLACEHOLDER
                     f"    __gm__ uint8_t* {gm[name]} = (__gm__ uint8_t*)(uintptr_t)nt_arg_words[{arg_block_slots}];"
                 )
                 arg_block_slots += 1
+
+            if workspace_bytes:
+                loads.append(
+                    "    __gm__ uint8_t* nt_workspace = (__gm__ uint8_t*)(uintptr_t)"
+                    f"nt_arg_words[{arg_block_slots}];"
+                )
 
             casts = (
                 "    __gm__ uint64_t* nt_arg_words = (__gm__ uint64_t*)nt_args_gm;\n"
@@ -3669,6 +3685,19 @@ SCALAR_BODY_PLACEHOLDER
                 f"    nt_words[{index}] = (uint64_t){name};"
                 for index, name in enumerate(gm)
             )
+
+            if workspace_bytes:
+                words = (
+                    words
+                    + f"""
+    static void* nt_ws_dev = nullptr;
+
+    if (nt_ws_dev == nullptr) {{
+        aclrtMalloc((void**)&nt_ws_dev, {workspace_bytes}, ACL_MEM_MALLOC_HUGE_FIRST);
+    }}
+
+    nt_words[{len(gm)}] = (uint64_t)nt_ws_dev;"""
+                )
             arg_block = f"""    static uint64_t* nt_arg_dev = nullptr;
     static uint64_t* nt_arg_host = nullptr;
 
