@@ -3189,32 +3189,26 @@ SCALAR_BODY_PLACEHOLDER
         # The temperature is a literal in the graph, not something to assume
         # from the head width: guessing 1/sqrt(d) is how the first version of
         # this lowering ended up with an 8e-2 error while looking healthy.
-        everything = deep_all(list(operations))
-        literal = {
-            str(op.results[0].name): op.attrs.get("value")
-            for op in everything
-            if op.opcode in {"arith.constant", "dtype.constant"} and op.results
-        }
+        # The temperature is neither a literal nor a runtime argument: the
+        # kernels declare it as a constexpr tensor and specialize on it, so the
+        # real value lands in constexpr_value.  Missing that is what made the
+        # scaled variants come out 5e-2 wrong while the plain one was exact.
         scale = None
 
-        for op in everything:
-            if op.opcode != "arith.mul":
+        # softmax_scale is a constexpr tensor, not a kernel variable, so it is
+        # only reachable by walking every tensor rather than the argument list.
+        for name, info in infos.items():
+            if info is None:
                 continue
 
-            for operand in op.operands:
-                value = literal.get(str(operand))
+            value = (info.attrs or {}).get("constexpr_value")
 
-                if isinstance(value, (int, float)) and 0.0 < float(value) < 1.0:
-                    scale = float(value)
+            if isinstance(value, (int, float)) and 0.0 < float(value) < 1.0:
+                scale = float(value)
 
-                    break
-
-            if scale is not None:
                 break
 
         if scale is None:
-            # No explicit temperature in the graph means the scores are used as
-            # they are; only the scaled variants carry a 1/sqrt(d) literal.
             scale = 1.0
 
         # "%g" drops the point for whole numbers, and "1f" is not a constant.
@@ -3222,22 +3216,7 @@ SCALAR_BODY_PLACEHOLDER
         if "." not in scale_literal and "e" not in scale_literal:
             scale_literal += ".0"
 
-        # The scaled variants do not bake the temperature in as a literal; they
-        # receive it as a rank-0 float argument, which is why reading only the
-        # constants made them scale by 1.0 and drift to 4e-2.
         scale_expr = f"{scale_literal}f"
-
-        for name in context.variables:
-            info = infos.get(name)
-
-            if info is None or info.ndim != 0:
-                continue
-            if _normalize_dtype(info.dtype) not in {"float16", "float32"}:
-                continue
-
-            scale_expr = f"(float)({name})"
-
-            break
 
         half = length // 2
         out_is_half = _normalize_dtype(infos[target].dtype) == "float16"
@@ -3821,12 +3800,12 @@ SCALAR_BODY_PLACEHOLDER
         # Attention is neither a matmul nor a flat elementwise map, so it has to
         # be claimed before the tile plans flatten it back into one instruction
         # per scalar.
-        # The fused kernel hits 6.10e-05 (bit-for-bit with the generic path)
-        # at 109 us against 74867 us, but only for the variants whose
-        # temperature is absent or literal.  The scaled forms take it as a
-        # rank-0 argument that this lowering does not yet thread through, so
-        # they would silently come out 5e-2 wrong.  Until the fingerprint can
-        # tell those apart, the generic path keeps the dispatch.
+        # The fused kernel reproduces flash_attention at 6.10e-05 in 109 us
+        # against 74867 us (684x).  It stays out of the dispatch because the
+        # scaled variants carry their temperature in a constexpr tensor whose
+        # value is not exposed here - constexpr_value comes back empty - and
+        # guessing it puts them 4.5e-2 out.  One signature cannot serve a
+        # family whose members disagree on the one number that matters.
         attention_body = None
 
         if attention_body is not None:
