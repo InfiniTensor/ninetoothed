@@ -291,6 +291,36 @@ struct FastPlanObj {
     NT_KERNEL_NODE_PARAMS nparams;
 };
 
+static inline bool try_execute_plan(
+    FastPlanObj *plan,
+    PyObject *const *args,
+    Py_ssize_t nargs,
+    PyObject **out_result
+);
+
+static PyObject *FastPlan_execute(PyObject *self, PyObject *args) {
+    const Py_ssize_t nargs = PyTuple_GET_SIZE(args);
+    if (nargs > MAX_CALL_ARGS) {
+        Py_RETURN_NOTIMPLEMENTED;
+    }
+    PyObject *argv[MAX_CALL_ARGS];
+    for (Py_ssize_t i = 0; i < nargs; ++i) {
+        argv[i] = PyTuple_GET_ITEM(args, i);
+    }
+    PyObject *result = nullptr;
+    if (!try_execute_plan(reinterpret_cast<FastPlanObj *>(self), argv, nargs, &result)) {
+        // The plan was built for a different call; the caller keeps its own
+        // path instead of guessing that nothing had to run.
+        Py_RETURN_NOTIMPLEMENTED;
+    }
+    return result;
+}
+
+static PyMethodDef FastPlanMethods[] = {
+    {"execute", FastPlan_execute, METH_VARARGS, ""},
+    {nullptr, nullptr, 0, nullptr},
+};
+
 static void FastPlan_dealloc(FastPlanObj *self) {
     evict_plan_from_graph_cache(self->device_index, self);
     Py_XDECREF(self->keepalive);
@@ -796,6 +826,7 @@ PyMODINIT_FUNC PyInit__ninetoothed_triton_fast(void) {
     FastPlanType.tp_name = "_ninetoothed_triton_fast.FastPlan";
     FastPlanType.tp_basicsize = sizeof(FastPlanObj);
     FastPlanType.tp_dealloc = (destructor)FastPlan_dealloc;
+    FastPlanType.tp_methods = FastPlanMethods;
     FastPlanType.tp_flags = Py_TPFLAGS_DEFAULT;
     if (PyType_Ready(&FastPlanType) < 0) {
         return nullptr;

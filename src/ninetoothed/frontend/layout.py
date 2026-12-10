@@ -150,6 +150,13 @@ def _source_attrs(tensor) -> dict[str, Any]:
         "source_shape": tuple(_text(size) for size in source_shape),
         "source_dtype": None if dtype is None else str(dtype),
         "other": getattr(source, "other", None),
+        # A compile-time tensor keeps its Python value here so that backends can
+        # fold it into generated code instead of materialising a runtime scalar.
+        "constexpr_value": (
+            None
+            if getattr(source, "value", None) is None
+            else _text(getattr(source, "value", None))
+        ),
         "source_strides": tuple(
             str(source.stride_string(dim))
             for dim in range(source_ndim)

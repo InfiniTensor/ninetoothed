@@ -104,16 +104,28 @@ def _short_reduction_candidate(kernel, reduction):
         return None
 
     operations = kernel.ssa.blocks[0].operations
-    store = operations[-1]
+    stores = tuple(op for op in operations if op.opcode == "mem.store")
     reductions = set(reduction["reductions"])
 
-    if store.opcode != "mem.store" or set(store.attrs) - {"target", "target_shape"}:
+    if not stores or any(
+        set(store.attrs) - {"target", "target_shape"} for store in stores
+    ):
         return None
 
-    for op in operations[:-1]:
+    store_targets = {store.operands[1] for store in stores}
+
+    if len(store_targets) != len(stores):
+        return None
+
+    for op in operations:
+        if op.opcode == "mem.store":
+            if op.operands[0] in store_targets:
+                return None
+            continue
+
         if (
             op.regions
-            or store.operands[1] in op.operands
+            or any(operand in store_targets for operand in op.operands)
             or any(len(result.type.shape) > 2 for result in op.results)
         ):
             return None
@@ -183,7 +195,7 @@ def _short_reduction_candidate(kernel, reduction):
             or len(layout.application_shape) not in {1, 2}
             or layout.application_shape[0].render() != reduction["parallel_shape"][0]
             or (
-                tensor.name == store.operands[1]
+                tensor.name in store_targets
                 and (custom_tiling or "pad" in layout_ops)
             )
         ):
@@ -208,12 +220,13 @@ def short_reduction_row_batch(kernel, reduction):
     override = os.environ.get("NINETOOTHED_REDUCTION_ROWS")
 
     if single_row_tile:
-        # Pack rows until the program holds about 1024 elements.  The device
-        # reaches peak throughput at 32 rows of 32 columns; smaller batches
-        # leave the reduction lanes under-used.
+        # Multiple reductions in one row (for example max + sum in softmax)
+        # increase live values. Use a smaller tile to control register pressure;
+        # a single reduction can still pack twice as many elements.
         if override and override.isdigit():
             return max(1, int(override))
-        return min(64, max(8, 1024 // column_block))
+        budget = reduction_row_element_budget(kernel, reduction)
+        return min(64, max(8, budget // column_block))
 
     # Short windows can use a wider row tile while keeping the block bounded.
     return min(64, max(8, 256 // column_block))
@@ -233,6 +246,14 @@ def dynamic_reduction_row_batch(kernel, reduction):
         return False
 
     return not str(reduction["extent"]).isdecimal()
+
+
+def reduction_row_element_budget(kernel, reduction):
+    """Return the per-program element budget for independent reduction rows."""
+    del reduction  # The reduction count is a property of the fused SSA program.
+    operations = kernel.ssa.blocks[0].operations
+    reduction_count = sum(op.opcode.startswith("reduce.") for op in operations)
+    return 512 if reduction_count > 1 else 1024
 
 
 class TritonBlockReductions(Pass):

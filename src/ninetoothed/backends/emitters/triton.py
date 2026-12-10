@@ -53,6 +53,33 @@ def _target_metadata(kernel: Kernel) -> dict[str, Any]:
     return dict(profile.get("metadata", {}))
 
 
+def _target_warp_size(kernel: Kernel) -> int:
+    """Return the target's warp width, defaulting to 32 lanes.
+
+    Reduction heuristics budget elements per warp.  A hard-coded 32-lane
+    budget mis-sizes every kernel on targets whose warp is wider (for example
+    the 64-lane Iluvatar parts), so prefer the explicit platform profile and
+    fall back to the Triton runtime's detected target.
+    """
+    configured = _target_metadata(kernel).get("triton_warp_size")
+
+    if configured is not None:
+        try:
+            warp_size = int(configured)
+        except (TypeError, ValueError):
+            warp_size = 0
+
+        if warp_size > 0:
+            return warp_size
+
+    try:
+        from triton.runtime import driver
+
+        return int(driver.active.get_current_target().warp_size)
+    except Exception:
+        return 32
+
+
 def _simple_flat_elementwise_kernel(kernel: Kernel) -> bool:
     """Whether every tensor uses a single plain one-dimensional tile access.
 
@@ -278,6 +305,19 @@ class TritonTarget(EmitterTarget):
     def where(self, cond, yes, no):
         return f"tl.where({cond}, {yes}, {no})"
 
+    def format_block_dot(self, operation, args, context):
+        del operation
+
+        if len(args) != 2:
+            return self.call("block_dot", args)
+
+        precision = _target_metadata(context.kernel).get("triton_dot_input_precision")
+
+        if isinstance(precision, str) and precision:
+            return f"tl.dot({args[0]}, {args[1]}, input_precision={precision!r})"
+
+        return f"tl.dot({args[0]}, {args[1]})"
+
     def call(self, name, args):
         if name == "where":
             return self.where(args[0], args[1], args[2])
@@ -320,6 +360,7 @@ class TritonTarget(EmitterTarget):
             "exp": "tl.exp",
             "exp2": "tl.exp2",
             "floor": "tl.floor",
+            "trunc": "libdevice.trunc",
             "log": "tl.log",
             "log1p": "tl.log",
             "log2": "tl.log2",
@@ -622,6 +663,9 @@ class TritonTarget(EmitterTarget):
         body = common.rewrite_index_math(context.body, c_style=False)
         target_metadata = _target_metadata(kernel)
         grid_limit = target_metadata.get("triton_grid_limit")
+        # Keep the runtime warp count and the layout-time warp count on the
+        # same per-warp element budget, scaled from the 32-lane baseline.
+        reduction_warp_budget = 16 * _target_warp_size(kernel)
         ssa_program = getattr(kernel, "ssa", None)
         schedule = dict(getattr(ssa_program, "metadata", {}).get("schedule", {}))
         elementwise_grid = schedule.get("granularity") == "elementwise-grid"
@@ -804,12 +848,30 @@ class TritonTarget(EmitterTarget):
                 f"nt_reduction_row_mask = nt_reduction_rows < ({logical_total})\n"
             )
             offsets += "[None, :]"
-            mask = f"nt_reduction_row_mask & ({mask})"
+
+            # The program mask bounds each lane's column *and* its row.  The
+            # tile width (``context.total``) is a tunable block that may be
+            # padded past the logical row length, so bounding by it would let a
+            # wide block read the neighbouring rows and quietly change the
+            # reduction result.  Bound by the operand's real source extent
+            # instead; whole-tile accesses then drop the per-dimension source
+            # checks without losing correctness.
+            column_extent = reduction.get("source_extent") or context.total
+            mask = f"nt_reduction_row_mask & (offsets < ({column_extent}))"
 
             if dynamic_rows:
+                from ninetoothed.backends.triton_reductions import (
+                    reduction_row_element_budget,
+                )
+
+                row_element_budget = reduction_row_element_budget(kernel, reduction)
+                row_count_expr = os.environ.get("NINETOOTHED_REDUCTION_ROWS") or (
+                    f"max(1, min(64, {row_element_budget} // block))"
+                )
                 launch_rows = (
-                    f"    nt_reduction_rows = {os.environ.get('NINETOOTHED_REDUCTION_ROWS') or 'max(1, min(64, 1024 // block))'}\n"
-                    "    nt_num_warps = max(1, min(4, (block * nt_reduction_rows) // 512))\n"
+                    f"    nt_reduction_rows = {row_count_expr}\n"
+                    "    nt_num_warps = max(1, min(4, (block * nt_reduction_rows) // "
+                    f"{reduction_warp_budget}))\n"
                 )
                 launch_warps = "nt_num_warps"
                 launch_grid = f"(triton.cdiv({logical_total}, nt_reduction_rows),)"
@@ -916,7 +978,8 @@ def _reduction_num_warps(context: ModuleRenderContext) -> int:
     turns every ``reduce<axis=1>`` into a shared-memory reduction.  Packing
     more rows into one warp keeps the reduction in registers and was about
     twice as fast for the 32/64-wide rows of this catalog.  The element budget
-    per warp (512) matches the measured sweep on the target device.
+    per warp is 16 per lane, i.e. 512 on a 32-lane warp and 1024 on a 64-lane
+    warp; the measured 512-element sweep was taken on 32 lanes.
     """
     width = str(context.total)
 
@@ -932,7 +995,9 @@ def _reduction_num_warps(context: ModuleRenderContext) -> int:
         rows = 8
     rows = max(1, rows)
 
-    return max(1, min(4, (padded * rows) // 512))
+    budget = 16 * _target_warp_size(context.kernel)
+
+    return max(1, min(4, (padded * rows) // budget))
 
 
 TARGET = TritonTarget()

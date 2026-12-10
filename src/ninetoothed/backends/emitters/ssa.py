@@ -1470,8 +1470,6 @@ def _emit_value(name: str, ctx: _EmitContext) -> str:
 
     if ctx.bindings and name in ctx.bindings:
         bound = ctx.bindings[name]
-        import sys as _sys
-        print(f"DBGBIND name={name} bound={bound!r} reduce_index={ctx.reduce_index} reduce_axis={ctx.reduce_axis}", file=_sys.stderr)
 
         if (
             ctx.target.vector_value_semantics
@@ -1795,6 +1793,12 @@ def _operation_expr(op: ssa.Operation, ctx: _EmitContext) -> str:
         return _cast_value(op, _emit_value(op.operands[0], ctx), ctx)
 
     if opcode == "select.where":
+        trunc_operand = _trunc_sign_select_operand(op, ctx)
+
+        if trunc_operand is not None:
+            value = target.call("trunc", (_emit_value(trunc_operand, ctx),))
+            return target.check_numeric_result(op, value, ctx)
+
         args = tuple(_emit_value(operand, ctx) for operand in op.operands)
         args = (_materialize_bool_expr(args[0], ctx) or args[0], args[1], args[2])
 
@@ -1928,6 +1932,55 @@ def _broadcast_reciprocal_div(
     return f"({args[0]} * (1.0 / {args[1]}))"
 
 
+def _trunc_sign_select_operand(op: ssa.Operation, ctx: _EmitContext) -> str | None:
+    """Recognize ``x < 0 ? ceil(x) : floor(x)`` as truncation.
+
+    The pattern is valid for finite values, signed zero, infinities and NaNs.
+    Keeping this as an SSA-level peephole lets any kernel expressing truncation
+    through the equivalent sign/select graph benefit from one target intrinsic.
+    """
+    if (
+        ctx.target.backend is not Target.TRITON
+        or op.opcode != "select.where"
+        or len(op.operands) != 3
+        or not op.results
+        or _normalize_dtype(op.results[0].type.dtype) != "float32"
+    ):
+        return None
+
+    condition_name, negative_name, nonnegative_name = op.operands
+    condition = ctx.operations.get(condition_name)
+
+    if condition is None or condition.opcode != "cmp.lt" or len(condition.operands) != 2:
+        return None
+
+    value_name, zero_name = condition.operands
+    zero = ctx.operations.get(zero_name)
+
+    if zero is None or zero.opcode != "arith.constant":
+        return None
+
+    zero_value = zero.attrs.get("value")
+
+    if isinstance(zero_value, bool) or zero_value not in (0, 0.0, "0", "0.0"):
+        return None
+
+    negative = ctx.operations.get(negative_name)
+    nonnegative = ctx.operations.get(nonnegative_name)
+
+    if (
+        negative is None
+        or negative.opcode != "math.ceil"
+        or negative.operands != (value_name,)
+        or nonnegative is None
+        or nonnegative.opcode != "math.floor"
+        or nonnegative.operands != (value_name,)
+    ):
+        return None
+
+    return value_name
+
+
 def _emit_linalg_dot(
     op: ssa.Operation, ctx: _EmitContext, coords: tuple[str, ...] | None = None
 ) -> str:
@@ -1952,7 +2005,7 @@ def _emit_linalg_dot(
         rhs_value = _emit_element(rhs, ctx.target.block_coords(rhs_axes), ctx)
         args = ctx.target.coerce_dot_args(op, (lhs_value, rhs_value), ctx)
 
-        return ctx.target.call("block_dot", args)
+        return ctx.target.format_block_dot(op, args, ctx)
 
     if not lhs_axes or not rhs_axes:
         return ctx.target.call(
@@ -2202,6 +2255,18 @@ def _emit_element(name: str, coords: tuple[str, ...], ctx: _EmitContext) -> str:
         return _emit_pointer_load(op.operands[0], coords, ctx)
 
     if op.opcode == "select.where":
+        trunc_operand = _trunc_sign_select_operand(op, ctx)
+
+        if trunc_operand is not None:
+            result_axes = tuple(str(dim) for dim in op.results[0].type.shape)
+            operand_coords = _broadcast_coords(
+                coords, result_axes, _value_axes(trunc_operand, ctx)
+            )
+            value = ctx.target.call(
+                "trunc", (_emit_element(trunc_operand, operand_coords, ctx),)
+            )
+            return ctx.target.check_numeric_result(op, value, ctx)
+
         result_axes = (
             tuple(str(dim) for dim in op.results[0].type.shape)
             if op.results
@@ -2909,6 +2974,9 @@ def _emit_reduce_element(
     body = ctx.child(
         lines=body_lines,
         memo=dict(ctx.memo),
+        reduce_axis=axis,
+        reduce_index=loop_var,
+        reduce_flattened=axis is None,
         local_suffix=_nested_local_suffix(ctx, local),
     )
 
@@ -3025,8 +3093,6 @@ def _load_tensor_at(
     dtype_level = _dtype_level(name, ctx) if level is None else level
     axes = _access_axes(info, ctx, dtype_level, fallback=_value_axes(name, ctx))
     view_index = _linearized_index(coords, axes) if coords else "0"
-    import sys as _sys
-    print(f"DBGAT name={name} coords={coords} axes={axes} view_index={view_index!r} reduce_index={ctx.reduce_index} reduce_axis={ctx.reduce_axis}", file=_sys.stderr)
     source_index = _target_index_expr(
         ctx.target,
         _source_index_for_value(
@@ -3485,6 +3551,8 @@ def _emit_reduce(local: str, op: ssa.Operation, ctx: _EmitContext) -> str:
         reduce_axis=0 if normalized_axis is None else normalized_axis,
         reduce_index=loop_var,
         reduce_flattened=axis is None,
+        index_expr=loop_var,
+        inner_index_expr=loop_var,
         mask_expr=ctx.mask_expr if axis is not None else None,
         indent=ctx.indent + _indent_unit(ctx.target),
         local_suffix=_nested_local_suffix(ctx, local),
@@ -3729,6 +3797,51 @@ def _emit_scf_for(local: str, op: ssa.Operation, ctx: _EmitContext) -> str | Non
         else:
             vector_bindings.discard(block_arg)
 
+    region = op.regions[0]
+    inner_defined = {
+        induction,
+        *(str(attr["block_arg"]) for attr in iter_attrs),
+        *(arg.name for arg in region.args),
+    }
+
+    def _collect_region_refs(block):
+        refs = []
+        for inner in block.operations:
+            for operand in inner.operands:
+                refs.append(operand)
+            for sub in inner.regions:
+                inner_defined.update(arg.name for arg in sub.args)
+                refs.extend(_collect_region_refs(sub))
+            for res in inner.results:
+                inner_defined.add(res.name)
+        return refs
+
+    hoisted_seen: set[str] = set()
+    hoist_stack = [
+        ref
+        for ref in _collect_region_refs(region)
+        if ref not in inner_defined and ref not in ctx.memo
+    ]
+    hoist_targets: list[str] = []
+    while hoist_stack:
+        cur = hoist_stack.pop()
+        if cur in hoisted_seen or cur in inner_defined or cur in ctx.memo:
+            continue
+        hoisted_seen.add(cur)
+        cur_def = ctx.operations.get(cur)
+        if cur_def is None:
+            continue
+        if cur_def.opcode in {"scf.for", "scf.if"}:
+            hoist_targets.append(cur)
+        else:
+            for operand in cur_def.operands:
+                if operand not in hoisted_seen and operand not in inner_defined:
+                    hoist_stack.append(operand)
+
+    for target_name in reversed(hoist_targets):
+        if target_name not in ctx.memo:
+            _emit_value(target_name, ctx)
+
     ctx.lines.append(ctx.target.loop_header(loop_var, lower, upper, step))
     body_lines: list[str] = []
     body = ctx.child(
@@ -3739,7 +3852,6 @@ def _emit_scf_for(local: str, op: ssa.Operation, ctx: _EmitContext) -> str | Non
         vector_bindings=frozenset(vector_bindings),
         local_suffix=_nested_local_suffix(ctx, local),
     )
-    region = op.regions[0]
     yields: tuple[str, ...] = ()
 
     for inner_op in region.operations:
@@ -4068,8 +4180,6 @@ def _region_yield(
 
 def _tensor_value(name: str, ctx: _EmitContext) -> str:
     info = ctx.tensor_infos.get(name, _TensorInfo(name=name))
-    import sys as _sys
-    print(f"DBGTV name={name} ndim={info.ndim} reduce_axis={ctx.reduce_axis} reduce_index={ctx.reduce_index} axes={_value_axes(name, ctx)}", file=_sys.stderr)
 
     if info.attrs is not None and info.attrs.get("source_ndim") == 0 and info.shape:
         return _load_tensor_at(name, _current_coords(_value_axes(name, ctx), ctx), ctx)
@@ -4105,8 +4215,6 @@ def _load_tensor(
     extract_indices: tuple[str, ...] = (),
     value_coords: tuple[str, ...] = (),
 ) -> str:
-    import sys as _sys
-    print(f"DBGLOAD name={name} view_index={view_index!r} reduce_index={ctx.reduce_index} reduce_axis={ctx.reduce_axis}", file=_sys.stderr)
     info = ctx.tensor_infos.get(name)
     source_index = _target_index_expr(
         ctx.target,
@@ -4316,6 +4424,12 @@ def _template_coords(
         if _strip_redundant_parens(view_index) == _strip_redundant_parens(tile_index):
             return ctx.coordinate_exprs
 
+    if len(value_coords) == len(shape):
+        # The caller already holds the tile coordinates (with any reduction
+        # loop variable substituted in); reuse them instead of re-decoding the
+        # linear view index, which would drop the reduction coordinate.
+        return value_coords
+
     output_axes = (
         tuple(str(axis) for axis in _value_axes(info.name, ctx))
         if info is not None
@@ -4337,9 +4451,6 @@ def _template_coords(
         # with a division, and a unit-extent axis decodes to a division that is
         # statically zero.
         return _current_coords(output_axes, ctx)
-
-    if len(value_coords) == len(shape):
-        return value_coords
 
     return _coords_from_linear(view_index, shape, ctx.target)
 
@@ -4698,6 +4809,11 @@ def _combined_mask(
                 # coordinate of the tile, so the per-dimension template checks
                 # are redundant.  Clearing them removes a dozen integer
                 # comparisons and divisions from each element.
+                #
+                # The program mask must therefore bound the tile by the real
+                # source extent, not by the (possibly wider) block width.  The
+                # row-vector reduction emitter guarantees that when it builds
+                # its batched-row mask.
                 return masks[0]
             # A rank-one source that the layout never indexes by the row
             # coordinate (``gamma.tile((hidden,))`` broadcast through

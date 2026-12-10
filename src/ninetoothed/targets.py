@@ -570,6 +570,16 @@ def create_default_platform_registry() -> PlatformRegistry:
             metadata={"triton_dot_operand_coercions": {"float32": "float16"}},
         ),
         PlatformProfile(
+            name="iluvatar-mr-v100",
+            aliases=("mr-v100",),
+            accelerator_vendor="iluvatar",
+            accelerator_name="mr-v100",
+            compute_arch="ivcore11",
+            device_types=("cuda",),
+            backend_modes=_backend_modes((Target.TRITON,), modes=("jit",)),
+            metadata={"triton_warp_size": 64},
+        ),
+        PlatformProfile(
             name="metax-c550",
             accelerator_vendor="metax",
             accelerator_name="c550",
@@ -604,6 +614,19 @@ def create_default_platform_registry() -> PlatformRegistry:
             compute_arch="hpcc-80",
             device_types=("cuda",),
             backend_modes={},
+        ),
+        PlatformProfile(
+            name="moore-threads-mtt-s4000",
+            aliases=("mtt-s4000", "musa-s4000"),
+            accelerator_vendor="moore-threads",
+            accelerator_name="mtt-s4000",
+            compute_arch="musa-22",
+            device_types=("musa", "cuda"),
+            backend_modes=_backend_modes((Target.TRITON,), modes=("jit",)),
+            metadata={
+                "triton_warp_size": 128,
+                "triton_dot_input_precision": "ieee",
+            },
         ),
         PlatformProfile(
             name="moore-threads-mtt-s5000",

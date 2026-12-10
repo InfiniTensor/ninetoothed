@@ -143,6 +143,11 @@ class EmitterTarget(ABC):
 
         return None
 
+    def format_block_dot(self, operation, args, context):
+        del operation, context
+
+        return self.call("block_dot", args)
+
     def emit_reduction_loop(self, local, operation, context):
         del local, operation, context
 

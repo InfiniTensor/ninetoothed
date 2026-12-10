@@ -194,7 +194,14 @@ def _graph_stream_benchmark(
         return elapsed
 
     pilot = capture(8)
-    pilot.replay()
+    # The first replay absorbs graph instantiation and first-touch priming.
+    # Timing it made the call-count estimate read long, so ``calls`` came out
+    # a power of two too small and every later sample was divided by that
+    # undercount -- a 9.4 us kernel intermittently reported 19 us or 76 us.
+    for _ in range(3):
+        pilot.replay()
+
+    runtime.synchronize()
     elapsed = measure(pilot)
     calls = min(1024, max(1, 1 << max(0, ceil(8 / elapsed) - 1).bit_length()))
     graph = pilot if calls == 8 else capture(calls)

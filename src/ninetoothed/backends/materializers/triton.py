@@ -320,9 +320,8 @@ class _LowLevelTritonLaunch:
         return self._prime(args, kwargs)
 
     def _prime(self, args, kwargs):
-        compiled = self._call.invoke((), args, kwargs)
-
         try:
+            compiled = self._compile(args, kwargs)
             self._invoke = self._build(compiled, args, kwargs)
         except Exception:  # noqa: BLE001 - unsupported kernels keep the JIT path
             if os.environ.get("NINETOOTHED_TRITON_FAST_DEBUG"):
@@ -332,8 +331,45 @@ class _LowLevelTritonLaunch:
             self._invoke = lambda call_args, call_kwargs: self._call.invoke(
                 (), call_args, call_kwargs
             )
+            return self._invoke(args, kwargs)
 
-        return None
+        # The primed call must still execute once.  When the C++ plan is
+        # available it is both the fastest and the most robust way to issue
+        # it: the plan never enters the Triton launcher, which pays a device
+        # query per argument and, on MUSA, can stall inside the driver.
+        plan = self.fast_plan
+
+        if plan is not None and not kwargs:
+            result = plan.execute(*args)
+
+            if result is not NotImplemented:
+                return result
+
+        return self._invoke(args, kwargs)
+
+    def _compile(self, args, kwargs):
+        """Compile the bound kernel without issuing it.
+
+        Triton's ``warmup`` mode runs the full JIT binding, specialization and
+        compilation pipeline but skips ``kernel.run``.  Priming through a real
+        launch made the first call depend on the platform launcher, which is
+        both slower and, on MUSA, can stall inside the driver before the fast
+        dispatcher ever gets a chance to take over.
+        """
+        if self._kernel is None or self._grid is None:
+            raise TypeError("The kernel cannot be compiled without a launch.")
+
+        resolved_args = [value.resolve((), args, kwargs) for value in self._args]
+        resolved_kwargs = {
+            name: value.resolve((), args, kwargs) for name, value in self._kwargs
+        }
+
+        return self._kernel.run(
+            *resolved_args,
+            grid=tuple(self._grid),
+            warmup=True,
+            **resolved_kwargs,
+        )
 
     def _build(self, compiled, args, kwargs):
         import triton
@@ -983,21 +1019,12 @@ def _tuned_runtime_launch(
             return result
 
         if selected is None:
-            result = tuner(*args, **kwargs)
-            selected = tuner._best_func[key]
+            # Ask the tuner who won instead of taking its generic dispatch
+            # path: the winner is then primed once (prepared launch / C++
+            # dispatcher) before its first real invocation, which keeps the
+            # first call on the fast path on every backend.
+            selected = tuner.select(args, kwargs)
             record(selected)
-
-            try:
-                prepared = selected._ninetoothed_prepare(args, kwargs, public=public)
-            except Exception:  # noqa: BLE001
-                remember_repeat(args, kwargs, None)
-
-                return result
-
-            remember_best_effort(identity, selection_key, selected, prepared)
-            remember_repeat(args, kwargs, prepared)
-
-            return result
 
         try:
             prepared = selected._ninetoothed_prepare(args, kwargs, public=public)

@@ -35,6 +35,11 @@ class ReductionDomain:
     program_shapes: tuple[tuple[str, ...], ...] = ()
     program_constraints: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = ()
     program_compatible: bool = True
+    # Logical extent of the reduction operand's source along ``axis``.  The
+    # tiled ``extent`` above is the block width, which a tunable meta parameter
+    # may pad beyond the real row length; the source extent is the bound that
+    # must mask loads.
+    source_extent: str | None = None
 
     @property
     def extent(self) -> str:
@@ -63,6 +68,7 @@ class ReductionDomain:
             "program_constraints": self.program_constraints,
             "program_compatible": self.program_compatible,
             "extent": self.extent,
+            "source_extent": self.source_extent,
             "parallel_axes": self.parallel_axes,
             "parallel_shape": self.parallel_shape,
         }
@@ -320,6 +326,10 @@ def _domain(
     if scope and rejection is None:
         rejection = "nested-region reductions require scalar fallback"
 
+    source_extent = _source_extent(
+        operand, input_shape, axis, definitions, tensor_specs
+    )
+
     return (
         ReductionDomain(
             result=result.name,
@@ -334,9 +344,35 @@ def _domain(
             program_shapes=program_shapes,
             program_constraints=program_constraints,
             program_compatible=program_compatible,
+            source_extent=source_extent,
         ),
         rejection,
     )
+
+
+def _source_extent(operand, input_shape, axis, definitions, tensor_specs):
+    """Logical source extent of a reduction operand along its reduced axis.
+
+    Returns ``None`` unless every producer tensor has the same source rank as
+    the tiled operand and one unambiguous extent, so callers can fall back to
+    the block width instead of guessing.
+    """
+    extents = set()
+
+    for target in _producer_targets(operand, definitions, tensor_specs):
+        tensor = tensor_specs.get(target)
+
+        if tensor is None:
+            return None
+
+        source_shape = tuple(str(dim) for dim in tensor.attrs.get("source_shape", ()))
+
+        if len(source_shape) != len(input_shape) or not 0 <= axis < len(source_shape):
+            return None
+
+        extents.add(source_shape[axis])
+
+    return extents.pop() if len(extents) == 1 else None
 
 
 def _application_shape_equivalence(tensors):
@@ -641,8 +677,21 @@ def _program_contract(
                 reason = "reduction operand and store program domains do not match"
 
     if len(shapes) > 1:
-        compatible = False
-        reason = "reduction stores do not share one outer program domain"
+        ordered_shapes = tuple(sorted(shapes))
+        ranks = {len(shape) for shape in ordered_shapes}
+        static_products = {
+            product
+            for shape in ordered_shapes
+            if (product := _static_product(shape)) is not None
+        }
+        if len(ranks) > 1 or len(static_products) > 1:
+            compatible = False
+            reason = "reduction stores do not share one outer program domain"
+        else:
+            anchor = ordered_shapes[0]
+            for other in ordered_shapes[1:]:
+                constraints.append((other, anchor))
+            shapes = {anchor}
 
     return (
         tuple(sorted(shapes)),
@@ -776,9 +825,20 @@ def _schedule_contract(domains, rejections):
         for domain in live_domains
         for program_shape in domain.program_shapes
     }
+    ordered_program_domains = tuple(sorted(program_domains))
+    program_ranks = {len(shape) for shape in ordered_program_domains}
+    program_static_products = {
+        product
+        for shape in ordered_program_domains
+        if (product := _static_product(shape)) is not None
+    }
+    program_domains_compatible = (
+        len(ordered_program_domains) <= 1
+        or (len(program_ranks) == 1 and len(program_static_products) <= 1)
+    )
     emittable = (
         len(store_domains) == 1
-        and len(program_domains) <= 1
+        and program_domains_compatible
         and all(domain.program_compatible for domain in live_domains)
     )
 
@@ -789,26 +849,24 @@ def _schedule_contract(domains, rejections):
             "emittable": emittable,
         }
 
-    # Reductions that read different source tensors produce different
-    # `program_constraints` (the constraint encodes each tensor's own shape
-    # symbols).  That is a naming difference, not a difference in iteration
-    # domain: the emitter only uses scope/input_shape/axis/result_shape/
-    # program_shapes, and the constraints of the first live domain are used
-    # solely for launch-time shape validation.  Ignoring them here lets
-    # multi-operand losses (triplet/cosine, affine-grid style kernels) use the
-    # fast row-vector schedule instead of scalar fallback.
+    # Reductions that read different source tensors or write different output
+    # tensors of the same arranged rank produce different runtime shape symbols
+    # in `program_shapes` and `program_constraints`.  That is a naming
+    # difference, not a difference in iteration domain, provided the outer
+    # program ranks agree and no static extents conflict; we merge all
+    # constraints so launch-time validation verifies equality across all
+    # inputs and outputs.
     keys = {
         (
             domain.scope,
             domain.input_shape,
             domain.axis,
             domain.result_shape,
-            domain.program_shapes,
         )
         for domain in live_domains
     }
 
-    if len(keys) != 1:
+    if len(keys) != 1 or not program_domains_compatible:
         return {
             "mode": "scalar-fallback",
             "reason": "reductions do not share one iteration domain",
@@ -816,6 +874,13 @@ def _schedule_contract(domains, rejections):
         }
 
     domain = live_domains[0]
+    anchor_program_shape = domain.program_shapes[0]
+    merged_constraints = []
+    for item in live_domains:
+        merged_constraints.extend(item.program_constraints)
+        for pshape in item.program_shapes:
+            if pshape != anchor_program_shape:
+                merged_constraints.append((pshape, anchor_program_shape))
 
     return {
         "mode": "row-vector",
@@ -823,10 +888,11 @@ def _schedule_contract(domains, rejections):
         "value_shape": domain.input_shape,
         "result_shape": domain.result_shape,
         "extent": domain.extent,
+        "source_extent": domain.source_extent,
         "parallel_axes": domain.parallel_axes,
         "parallel_shape": domain.parallel_shape,
-        "program_shape": domain.program_shapes[0],
-        "program_constraints": domain.program_constraints,
+        "program_shape": anchor_program_shape,
+        "program_constraints": tuple(sorted(set(merged_constraints))),
         "reductions": tuple(item.result for item in live_domains),
     }
 

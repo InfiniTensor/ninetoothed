@@ -50,7 +50,15 @@ class AutoTuner:
 
         self._best_func = {}
 
-    def __call__(self, *args, **kwargs):
+    def select(self, args, kwargs=None):
+        """Return the winning candidate without invoking it.
+
+        Callers that can prime a faster invocation for the winner (prepared
+        launch plans, graph replay, C++ dispatchers) use this to avoid paying
+        the generic dispatch path once per new argument signature.
+        """
+        kwargs = {} if kwargs is None else kwargs
+
         if self._validator is not None:
             self._validator(args, kwargs)
 
@@ -65,15 +73,13 @@ class AutoTuner:
                 if all(math.isinf(timing) for timing in timings):
                     raise RuntimeError(self._all_candidates_failed_message(arg_key))
 
-                best_timing = min(timings)
-                best_timing_index = timings.index(best_timing)
-                best_func = self._funcs[best_timing_index]
-                result = best_func(*args, **kwargs)
+                best_func = self._funcs[timings.index(min(timings))]
                 self._best_func[arg_key] = best_func
 
-                return result
+        return best_func
 
-        return best_func(*args, **kwargs)
+    def __call__(self, *args, **kwargs):
+        return self.select(args, kwargs)(*args, **kwargs)
 
     @staticmethod
     def argument_key(args, kwargs=None):

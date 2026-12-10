@@ -4,7 +4,8 @@ import re
 
 
 def dense_staging_memory_guard(
-    context, inputs, outputs, *, pointer_suffix="", dense_inputs=True
+    context, inputs, outputs, *, pointer_suffix="", dense_inputs=True,
+    allow_alias=False,
 ) -> str:
     """Require complete dense read and write domains to be disjoint.
 
@@ -80,6 +81,11 @@ def dense_staging_memory_guard(
 
         if strides and (dense_inputs or name in output_names):
             for axis, stride in enumerate(strides):
+                # A literal size of one makes the disjunct constant true, and
+                # the ABI never declares a stride for a squeezed dimension, so
+                # emitting it here would reference an unknown identifier.
+                if shape[axis] == "1":
+                    continue
                 trailing = " * ".join(f"({n})" for n in shape[axis + 1 :]) or "1"
                 terms.append(f"(({shape[axis]}) == 1 || ({stride}) == ({trailing}))")
         elif strides:
@@ -88,6 +94,8 @@ def dense_staging_memory_guard(
             size = f"{width}ULL"
 
             for axis, stride in zip(shape, strides):
+                if axis == "1":
+                    continue
                 scaled = f"((uintptr_t)({stride}) * {width}ULL)"
                 terms.extend(
                     (
@@ -115,9 +123,19 @@ def dense_staging_memory_guard(
                 continue
 
             right, right_size = spans[other]
-            terms.append(
-                f"(({left} >= {right} && {left} - {right} >= {right_size}) || "
-                f"({right} >= {left} && {right} - {left} >= {left_size}))"
-            )
+            if allow_alias and other in input_names:
+                # An exactly aliased output is an in-place update: the vector
+                # loop reads a tile into UB before storing it, so a tile-for-tile
+                # rewrite never observes a half-written tile.
+                terms.append(
+                    f"(({left} == {right}) || "
+                    f"({left} >= {right} && {left} - {right} >= {right_size}) || "
+                    f"({right} >= {left} && {right} - {left} >= {left_size}))"
+                )
+            else:
+                terms.append(
+                    f"(({left} >= {right} && {left} - {right} >= {right_size}) || "
+                    f"({right} >= {left} && {right} - {left} >= {left_size}))"
+                )
 
     return " && ".join(terms) or "false"
