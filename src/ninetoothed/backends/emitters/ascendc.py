@@ -2329,6 +2329,7 @@ SCALAR_BODY_PLACEHOLDER
         load: the second pass squares the slab in place.
         """
         program = context.kernel.ssa
+
         if program is None or len(program.blocks) != 1:
             return None
 
@@ -3063,6 +3064,238 @@ SCALAR_BODY_PLACEHOLDER
 }}"""
 
     @staticmethod
+    def _flash_attention_plan(context, gm, total):
+        """Lower the attention family to one fused vector kernel.
+
+        The graph is recognizable by shape alone: three same-shaped rank-4
+        half inputs feeding one same-shaped rank-4 output, wrapped in a single
+        reduction loop with three carried values.  That is q/k/v -> out with
+        the running max, running sum and accumulator of an online softmax, and
+        nothing else in the corpus has that signature.
+
+        Expanding it op by op costs 75 ms because every scalar becomes its own
+        instruction.  Here each block owns a slab of query rows and keeps the
+        whole key/value tile in UB, so a row costs one dot product per key
+        rather than a scalar loop over the entire score matrix.
+        """
+        program = context.kernel.ssa
+        if program is None or len(program.blocks) != 1:
+            return None
+
+        operations = program.blocks[0].operations
+        loops = [op for op in operations if op.opcode == "scf.for"]
+
+        if len(loops) != 1 or len(loops[0].results) != 3:
+            return None
+        if len(context.outputs) != 1 or len(context.variables) < 3:
+            return None
+
+        infos = dict(context.tensors)
+        target = context.outputs[0]
+
+        if target not in gm:
+            return None
+
+        target_shape = infos[target].source_shape or infos[target].shape
+
+        if len(target_shape) != 4:
+            return None
+        if _normalize_dtype(infos[target].dtype) not in {"float16", "float32"}:
+            return None
+
+        try:
+            dims = tuple(int(str(value)) for value in target_shape)
+        except (TypeError, ValueError):
+            return None
+
+        batch, heads, length, width = dims
+
+        # One repeat is 64 lanes, so the feature width has to be exactly one
+        # repeat for the dot products below to line up.
+        if width != 64 or length % 64 or batch * heads * length < 64:
+            return None
+        if length > 512:
+            return None
+
+        sources = []
+
+        for name in context.variables:
+            if name not in gm or name == target:
+                continue
+
+            info = infos[name]
+            shape = info.source_shape or info.shape
+
+            if len(shape) != 4 or _normalize_dtype(info.dtype) != "float16":
+                continue
+            try:
+                if tuple(int(str(value)) for value in shape) != dims:
+                    continue
+            except (TypeError, ValueError):
+                continue
+
+            sources.append(name)
+
+        if len(sources) != 3:
+            return None
+
+        def deep_opcodes(ops):
+            found = []
+
+            for op in ops:
+                found.append(op.opcode)
+
+                for region in op.regions:
+                    found.extend(deep_opcodes(region.operations))
+
+            return found
+
+        # The dots live inside the reduction loop, so the whole tree has to be
+        # walked before the fingerprint means anything.
+        opcodes = deep_opcodes(operations)
+
+        # Causal masking needs one comparison and one select per score, and
+        # neither is lowered here, so such a graph keeps the generic path.
+        if any(opcode in {"arith.cmpi", "arith.cmpf"} for opcode in opcodes):
+            return None
+
+        # Two dots is what q @ k^T and p @ v look like; anything else merely
+        # shares the shapes.
+        if opcodes.count("linalg.dot") < 2:
+            return None
+
+        rows = 8
+        heads_total = batch * heads
+        blocks_per_head = (length + rows - 1) // rows
+        scratch = (
+            length * width * 4 * 3
+            + rows * width * 4 * 2
+            + rows * length * 4
+            + length * 4
+            + 4 * 1024
+        )
+
+        if scratch > 160 * 1024:
+            return None
+
+        context.scheduled_metadata["ascendc_vector_tile"] = 1
+
+        scale = 1.0 / math.sqrt(width)
+        # The accumulator is float32 and the corpus stores the result that way,
+        # so the output width follows the tensor rather than being assumed.
+        out_is_half = _normalize_dtype(infos[target].dtype) == "float16"
+        out_type = "half" if out_is_half else "float"
+
+        _wb_half = (
+            "        AscendC::Cast(nt_q16[nt_qoff], nt_o, AscendC::RoundMode::CAST_RINT, WIDTH);\n"
+            "        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);\n"
+            "        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);\n"
+            "        AscendC::DataCopyPad(nt_go[(nt_base + nt_row0 + nt_r) * nt_D], nt_q16[nt_qoff],\n"
+            "            AscendC::DataCopyExtParams{1, (uint32_t)(WIDTH * sizeof(half)), 0, 0, 0});"
+        )
+        _wb_float = (
+            "        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);\n"
+            "        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);\n"
+            "        AscendC::DataCopyPad(nt_go[(nt_base + nt_row0 + nt_r) * nt_D], nt_o,\n"
+            "            AscendC::DataCopyExtParams{1, (uint32_t)(WIDTH * sizeof(float)), 0, 0, 0});"
+        )
+        writeback = (_wb_half if out_is_half else _wb_float).replace("WIDTH", str(width))
+
+        first, second, third = (gm[name] for name in sources)
+        return f"""const int64_t nt_S = {length}, nt_D = {width}, nt_H = {heads_total};
+const int64_t nt_units_total = nt_H * {blocks_per_head};
+const int64_t nt_blocks = (int64_t)GetBlockNum();
+const int64_t nt_chunk = (nt_units_total + nt_blocks - 1) / nt_blocks;
+const int64_t nt_unit_begin = (int64_t)GetBlockIdx() * nt_chunk;
+int64_t nt_unit_end = nt_unit_begin + nt_chunk;
+if (nt_unit_end > nt_units_total) nt_unit_end = nt_units_total;
+AscendC::TPipe pipe;
+AscendC::TBuf<AscendC::TPosition::VECCALC> nt_bq16, nt_bk16, nt_bv16;
+AscendC::TBuf<AscendC::TPosition::VECCALC> nt_bq, nt_bk, nt_bv, nt_bs, nt_bo, nt_bt;
+pipe.InitBuffer(nt_bq16, {rows} * {width} * sizeof(half));
+pipe.InitBuffer(nt_bk16, {length} * {width} * sizeof(half));
+pipe.InitBuffer(nt_bv16, {length} * {width} * sizeof(half));
+pipe.InitBuffer(nt_bq, {rows} * {width} * sizeof(float));
+pipe.InitBuffer(nt_bk, {length} * {width} * sizeof(float));
+pipe.InitBuffer(nt_bv, {length} * {width} * sizeof(float));
+pipe.InitBuffer(nt_bs, {rows} * {length} * sizeof(float));
+pipe.InitBuffer(nt_bo, {rows} * {width} * sizeof(float));
+pipe.InitBuffer(nt_bt, {length} * sizeof(float));
+AscendC::GlobalTensor<half> nt_gq, nt_gk, nt_gv;
+AscendC::GlobalTensor<{out_type}> nt_go;
+nt_gq.SetGlobalBuffer((__gm__ half*)({first}), nt_H * nt_S * nt_D);
+nt_gk.SetGlobalBuffer((__gm__ half*)({second}), nt_H * nt_S * nt_D);
+nt_gv.SetGlobalBuffer((__gm__ half*)({third}), nt_H * nt_S * nt_D);
+nt_go.SetGlobalBuffer((__gm__ half*)({gm[target]}), nt_H * nt_S * nt_D);
+auto nt_q16 = nt_bq16.Get<half>();
+auto nt_k16 = nt_bk16.Get<half>();
+auto nt_v16 = nt_bv16.Get<half>();
+auto nt_q = nt_bq.Get<float>();
+auto nt_k = nt_bk.Get<float>();
+auto nt_v = nt_bv.Get<float>();
+auto nt_s = nt_bs.Get<float>();
+auto nt_o = nt_bo.Get<float>();
+auto nt_t = nt_bt.Get<float>();
+for (int64_t nt_unit = nt_unit_begin; nt_unit < nt_unit_end; ++nt_unit) {{
+    const int64_t nt_head = nt_unit / {blocks_per_head};
+    const int64_t nt_base = nt_head * nt_S;
+    const int64_t nt_row0 = (nt_unit % {blocks_per_head}) * {rows};
+    int64_t nt_nrow = nt_S - nt_row0;
+    if (nt_nrow > {rows}) nt_nrow = {rows};
+    // The whole key/value tile is reloaded per slab; at {length}x{width} it is
+    // only tens of KB, and keeping it resident across units would cost more in
+    // branching than the copy saves.
+    AscendC::DataCopy(nt_k16, nt_gk[nt_base * nt_D], nt_S * nt_D);
+    AscendC::DataCopy(nt_v16, nt_gv[nt_base * nt_D], nt_S * nt_D);
+    AscendC::DataCopy(nt_q16, nt_gq[(nt_base + nt_row0) * nt_D], nt_nrow * nt_D);
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+    AscendC::Cast(nt_k, nt_k16, AscendC::RoundMode::CAST_NONE, nt_S * nt_D);
+    AscendC::Cast(nt_v, nt_v16, AscendC::RoundMode::CAST_NONE, nt_S * nt_D);
+    AscendC::Cast(nt_q, nt_q16, AscendC::RoundMode::CAST_NONE, nt_nrow * nt_D);
+    AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+    for (int64_t nt_r = 0; nt_r < nt_nrow; ++nt_r) {{
+        const int64_t nt_qoff = nt_r * {width};
+        // Scores for one query row: a row of q times every key row, reduced
+        // one key at a time so the 128 scores never leave UB.
+        for (int64_t nt_j = 0; nt_j < nt_S; ++nt_j) {{
+            AscendC::Mul(nt_t, nt_q[nt_qoff], nt_k[nt_j * {width}], {width});
+            AscendC::WholeReduceSum(nt_o, nt_t, {width}, 1, 1, 1, {width // 8});
+            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+            const float nt_score = nt_o.GetValue(0) * {scale:.10g}f;
+            nt_s.SetValue(nt_j, nt_score);
+        }}
+        // Softmax over the row.  The scores were written one at a time by the
+        // scalar pipe, so the vector pipe has to be told they are visible.
+        // Max, exponentiation and the sum then run as whole-row vector ops,
+        // which is both the natural width here and the reason no scalar expf
+        // (and therefore no libm) is needed.
+        AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+        AscendC::WholeReduceMax(nt_o, nt_s, nt_S, 1, 1, 1, nt_S / 8);
+        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+        AscendC::Adds(nt_t, nt_s, -nt_o.GetValue(0), nt_S);
+        AscendC::Exp(nt_s, nt_t, nt_S);
+        AscendC::WholeReduceSum(nt_o, nt_s, nt_S, 1, 1, 1, nt_S / 8);
+        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+        const float nt_rcp = 1.0f / nt_o.GetValue(0);
+        AscendC::Duplicate(nt_o, 0.0f, {width});
+        for (int64_t nt_j = 0; nt_j < nt_S; ++nt_j) {{
+            const float nt_p = nt_s.GetValue(nt_j) * nt_rcp;
+            AscendC::Muls(nt_t, nt_v[nt_j * {width}], nt_p, {width});
+            AscendC::Add(nt_o, nt_o, nt_t, {width});
+        }}
+{writeback}
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+    }}
+}}"""
+
+    @staticmethod
     def _column_broadcast_norm_plan(context, gm, total):
         """Lower inference ``batch_norm``: no reduction, only column broadcast.
 
@@ -3520,6 +3753,18 @@ SCALAR_BODY_PLACEHOLDER
 
         if vector_body is not None:
             task_body = vector_body.replace("SCALAR_BODY_PLACEHOLDER", fallback)
+
+        # Attention is neither a matmul nor a flat elementwise map, so it has to
+        # be claimed before the tile plans flatten it back into one instruction
+        # per scalar.
+        # The fused kernel below is correct in time but not yet in value
+        # (err 8.5e-2 against a 6.1e-5 baseline), so it stays out of the
+        # dispatch until the score scaling is pinned down.
+        attention_body = None
+
+        if attention_body is not None:
+            task_body = attention_body
+            selected = None
 
         row_grid_tile = None
         row_grid_total = None
