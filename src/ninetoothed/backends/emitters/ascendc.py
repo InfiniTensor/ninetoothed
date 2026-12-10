@@ -3207,6 +3207,15 @@ SCALAR_BODY_PLACEHOLDER
             else {}
         )
 
+        if os.environ.get("NINETOOTHED_DEBUG_SSA"):
+            import sys as _s
+
+            print(
+                "[fa] specializations",
+                {str(k): repr(v) for k, v in specializations.items()},
+                file=_s.stderr,
+            )
+
         for value in specializations.values():
             try:
                 number = float(value)
