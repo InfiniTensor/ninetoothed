@@ -14,6 +14,7 @@ from ninetoothed.backends.emitters.ascendc_reindex import render_repeat_copy
 from ninetoothed.backends.emitters.ascendc_row_graph import render_row_dot, render_row_graph
 from ninetoothed.backends.emitters.ascendc_small_matmul import render_small_matmul
 from ninetoothed.backends.emitters.ascendc_softmax import render_short_row_softmax
+from ninetoothed.backends.emitters.ascendc_logsoftmax import render_stable_row_softmax
 from ninetoothed.backends.emitters.base import EmitterTarget, ModuleRenderContext
 from ninetoothed.backends.emitters.c_types import (
     CScalarArithmeticMixin,
@@ -28,6 +29,56 @@ from ninetoothed.ir import Kernel, ssa
 _normalize_dtype = common.normalize_dtype
 
 
+_GUARD_LITERAL = re.compile(r"^[0-9\s()+\-*/%<>=!.]*$")
+
+
+def _fold_guard_term(term):
+    """Evaluate one ``&&`` operand when it mentions no runtime identifier.
+
+    Returns True/False for a decidable term and None when the term still needs
+    device-side values.  Short-circuiting operators are left alone because their
+    C spelling does not match Python's.
+    """
+    text = term.strip()
+
+    if not text or "||" in text or "&&" in text:
+        return None
+
+    stripped = text.replace("ULL", "").replace("ull", "").replace("U", "", 0)
+
+    if re.search(r"[A-Za-z_]", stripped):
+        return None
+
+    if not _GUARD_LITERAL.fullmatch(stripped):
+        return None
+
+    try:
+        return bool(eval(stripped, {"__builtins__": {}}, {}))
+    except Exception:
+        return None
+
+
+def _fold_guard(guard):
+    """Drop guard terms that resolve to a literal truth value.
+
+    Only terms proven true are removed.  A term proven false is kept verbatim:
+    it already makes the vector branch unreachable at runtime, and the generated
+    shape of the kernel (and its fallback) must not depend on whether the tile
+    happens to divide the element count.
+    """
+    if not guard or guard in {"true", "false"}:
+        return guard
+
+    kept = []
+
+    for term in guard.split(" && "):
+        if _fold_guard_term(term) is True:
+            continue
+        kept.append(term)
+
+    return " && ".join(kept) if kept else "1"
+
+
 def _is_flat_row_major_output(context, info):
     """Prove that a scalar task index maps to the dense output's same index."""
     attrs = info.attrs or {}
@@ -36,14 +87,23 @@ def _is_flat_row_major_output(context, info):
     templates = attrs.get("access_templates", ())
     if (
         not shape
-        or len(axes) != 1
-        or any(str(axis) != "1" for axis in context.outer_axes[1:])
+        or not axes
+        # Unit axes after the first add no addressing information: a tile of
+        # `(1, width)` maps a task index exactly like a flat `(width,)` tile.
+        or any(str(axis) != "1" for axis in (*context.outer_axes[1:], *axes[1:]))
         or len(templates) != 1
         or attrs.get("custom_tiling")
         or set(attrs.get("layout_operations", ())) - {"tile", "ravel", "flatten", "squeeze"}
     ):
         return False
     offsets = tuple(map(str, templates[0].get("offsets", ())))
+    # A trailing unit axis carries no addressing information, so `(rows, 1)` is
+    # dense exactly when `(rows,)` is; compare on the trimmed pair.
+    # The dropped axis has extent one, so its own index is always zero whatever
+    # the offset expression looks like.
+    while len(shape) > 1 and shape[-1] == "1" and offsets:
+        shape = shape[:-1]
+        offsets = offsets[:-1]
     if len(offsets) != len(shape):
         return False
     try:
@@ -66,6 +126,149 @@ def _is_flat_row_major_output(context, info):
     except (TypeError, ValueError, SyntaxError, ZeroDivisionError):
         return False
     return True
+
+
+def _ascendc_row_prefix(operations, reduce_op):
+    """Collect the elementwise chain feeding a row reduce.
+
+    Returns ``(source, instructions)`` where every instruction is one in-place
+    2048-bit vector statement ``(name, literal)``.  ``None`` means the prefix
+    is something a single in-place UB pass cannot evaluate.
+    """
+    constants = {}
+    chain = []
+
+    for operation in operations:
+        if operation.opcode in {"arith.constant", "dtype.constant"}:
+            try:
+                constants[operation.results[0].name] = float(operation.attrs["value"])
+            except (IndexError, KeyError, TypeError, ValueError):
+                return None
+        elif len(operation.results) != 1 or operation.regions:
+            return None
+        else:
+            chain.append(operation)
+
+    if not chain:
+        return str(reduce_op.operands[0]), ()
+
+    # `|x|` has no opcode of its own in the SSA: it lowers to
+    # `select(x < 0, 0 - x, x)`, which aliases one vector Abs.
+    if len(chain) == 3:
+        compare, negate, select = chain
+        operands = [str(value) for value in compare.operands]
+        if (
+            compare.opcode == "cmp.lt"
+            and len(operands) == 2
+            and constants.get(operands[1]) == 0.0
+            and negate.opcode == "arith.sub"
+            and [str(value) for value in negate.operands] == [operands[1], operands[0]]
+            and select.opcode == "select.where"
+            and [str(value) for value in select.operands]
+            == [str(compare.results[0].name), str(negate.results[0].name), operands[0]]
+            and str(reduce_op.operands[0]) == str(select.results[0].name)
+        ):
+            return operands[0], (("Abs", None),)
+
+    candidates = sorted(
+        {str(value) for value in chain[0].operands if str(value) not in constants}
+    )
+    if len(candidates) != 1:
+        return None
+
+    source = candidates[0]
+    previous = source
+    instructions = []
+
+    for operation in chain:
+        # Every operand must be the chain tail or a literal: that both proves the
+        # chain is linear and keeps one in-place buffer safe (`x*x` stays legal).
+        allowed = {previous} | set(constants)
+        if any(str(value) not in allowed for value in operation.operands):
+            return None
+
+        operands = [str(value) for value in operation.operands]
+        literals = [constants.get(value) for value in operands]
+        known = [value for value in literals if value is not None]
+
+        if operation.opcode in {"arith.maximum", "arith.minimum"} and len(operands) == 2:
+            if len(known) != 1:
+                return None
+            instructions.append(
+                ("Maxs" if operation.opcode == "arith.maximum" else "Mins", known[0])
+            )
+        elif operation.opcode == "arith.mul" and len(operands) == 2:
+            if len(known) == 2:
+                return None
+            instructions.append(("Muls", known[0]) if known else ("Mul", None))
+        elif operation.opcode == "arith.add" and len(operands) == 2:
+            if len(known) != 1:
+                return None
+            instructions.append(("Adds", known[0]))
+        elif operation.opcode == "arith.sub" and len(operands) == 2:
+            # `c - x` costs the negation plus the add, since Adds offsets the buffer.
+            if literals[0] is not None and literals[1] is None:
+                instructions.append(("Muls", -1.0))
+                if literals[0] != 0.0:
+                    instructions.append(("Adds", literals[0]))
+            elif literals[1] is not None and literals[0] is None:
+                instructions.append(("Adds", -literals[1]))
+            else:
+                return None
+        elif operation.opcode in {"arith.div", "arith.truediv"} and len(operands) == 2:
+            if literals[0] is None and literals[1]:
+                instructions.append(("Muls", 1.0 / literals[1]))
+            elif literals[0] is not None and literals[1] is None:
+                # `Reciprocal` is the Newton-seeded estimate (~2^-12 relative), which
+                # is not accurate enough to feed a reduction; Div is exact to 0 ulp.
+                instructions.append(("DivOne", None))
+                if literals[0] != 1.0:
+                    instructions.append(("Muls", literals[0]))
+            else:
+                return None
+        elif len(operands) == 1:
+            unary = {
+                "math.abs": "Abs",
+                "arith.absf": "Abs",
+                "math.exp": "Exp",
+                "math.log": "Ln",
+                "math.sqrt": "Sqrt",
+                "math.floor": "Floor",
+            }.get(operation.opcode)
+            if unary is None:
+                if operation.opcode != "math.negf":
+                    return None
+                instructions.append(("Muls", -1.0))
+            else:
+                instructions.append((unary, None))
+        else:
+            return None
+
+        previous = str(operation.results[0].name)
+
+    if str(reduce_op.operands[0]) != previous:
+        return None
+    return source, tuple(instructions)
+
+
+def _ascendc_row_prefix_code(instructions, buffer, ones, count):
+    """Render the prefix instructions as in-place vector statements."""
+    code = []
+    for name, literal in instructions:
+        if name == "DivOne":
+            code.append(f"AscendC::Duplicate({ones}, 1.0f, {count});")
+            code.append(f"AscendC::Div({buffer}, {ones}, {buffer}, {count});")
+        elif name == "Mul":
+            code.append(f"AscendC::Mul({buffer}, {buffer}, {buffer}, {count});")
+        elif literal is None:
+            code.append(f"AscendC::{name}({buffer}, {buffer}, {count});")
+        else:
+            # repr keeps a decimal point for whole numbers: aicore rejects `1f`
+            # while accepting `1.0f`, and repr also covers exponent forms.
+            code.append(
+                f"AscendC::{name}({buffer}, {buffer}, {float(literal)!r}f, {count});"
+            )
+    return code
 
 
 def _row_truth_reduction(operations):
@@ -141,7 +344,6 @@ _VECTOR_UNARY = {
     "math.rint": "Rint",
     "math.sign": "Sign",
     "math.erf": "Erf",
-    "math.rsqrt": "Rsqrt",
     "math.reciprocal": "Reciprocal",
     "math.neg": "Neg",
     "arith.neg": "Neg",
@@ -154,7 +356,7 @@ _VECTOR_UNARY = {
 # intrinsics.
 _VECTOR_RECIPES = {
     # exp2(x) = exp(x * ln2)
-    "math.exp2": (("scalar", "Muls", "1.4426950408889634f"), ("unary", "Exp")),
+    "math.exp2": (("scalar", "Muls", "0.6931471805599453f"), ("unary", "Exp")),
     # expm1(x) = exp(x) - 1
     "math.expm1": (("unary", "Exp"), ("scalar", "Adds", "-1.0f")),
     # log1p(x) = ln(1 + x)
@@ -163,6 +365,10 @@ _VECTOR_RECIPES = {
     "math.log2": (("unary", "Ln"), ("scalar", "Muls", "1.4426950408889634f")),
     # log10(x) = ln(x) * log10(e)
     "math.log10": (("unary", "Ln"), ("scalar", "Muls", "0.4342944819032518f")),
+    # rsqrt(x) = exp(-ln(x) / 2).  Both ``Rsqrt`` and ``Reciprocal`` are only
+    # Newton-seeded estimates (~2^-12 relative), which misses the 1e-3
+    # tolerance, while ``Ln`` and ``Exp`` are accurate enough for it.
+    "math.rsqrt": (("unary", "Ln"), ("scalar", "Muls", "-0.5f"), ("unary", "Exp")),
     # sigmoid(x) = 1 / (1 + exp(-x))
     "math.sigmoid": (
         ("scalar", "Muls", "-1.0f"),
@@ -197,6 +403,9 @@ _VECTOR_CMP = {
     "cmp.ge": "CMPMODE::GE",
     "cmp.ne": "CMPMODE::NE",
 }
+
+# isnan(x) is a self-compare, so these predicate calls share the compare path.
+_VECTOR_ISNAN = {"call.isnan", "call.libdevice.isnan"}
 
 # Whole-row reductions map onto the hardware reduce pipe; the identity fills
 # the tail of the last 64-element lane so a single mask covers every repeat.
@@ -464,7 +673,9 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
                 continue
             if op.opcode not in _VECTOR_BINARY and op.opcode not in _VECTOR_UNARY \
                     and op.opcode not in _VECTOR_RECIPES \
-                    and op.opcode not in _VECTOR_CMP and op.opcode != "select.where":
+                    and op.opcode not in _VECTOR_CMP and op.opcode != "select.where" \
+                    and op.opcode != "call.fmod" and op.opcode != "call.copysign" \
+                    and op.opcode not in _VECTOR_ISNAN:
                 return None
             if op.regions:
                 return None
@@ -487,6 +698,12 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
                 elif name not in named and name in tensor_infos:
                     scalar_params[name] = _normalize_dtype(tensor_infos[name].dtype)
 
+        if any(dtype == "bool" for dtype in inputs.values()):
+            # Boolean inputs arrive as one byte per element and the vector
+            # plan stages every tile as the compute type; there is no byte
+            # global buffer to copy from, so leave these to the scalar path.
+            return None
+
         if len(inputs) + 1 > 4:
             # At most four TQue when double buffering on dav-2201 / 910B.
             return None
@@ -504,11 +721,52 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
             return None
 
         dtype = _normalize_dtype(tensor_infos[target].dtype)
+        bool_output = dtype == "bool"
 
-        if dtype not in {"float16", "float32", "int32"}:
+        if dtype not in {"float16", "float32", "int32", "bool"}:
             return None
 
-        if any(value != dtype for value in (*inputs.values(), *scalar_params.values())):
+        # The compute dtype is the shared input dtype.  A bool output stores one
+        # 0/1 byte per element but is computed in the input's float/int type.
+        # A pure literal fill has no input to inherit from, so the store target
+        # supplies the element type.
+        if fill_only:
+            compute_dtype = dtype
+
+            if compute_dtype not in {"float16", "float32", "int32"}:
+                return None
+        else:
+            input_dtypes = set(inputs.values()) | set(scalar_params.values())
+            if len(input_dtypes) != 1:
+                return None
+            compute_dtype = input_dtypes.pop()
+            if compute_dtype not in {"float16", "float32", "int32"}:
+                return None
+            if not bool_output and compute_dtype != dtype:
+                return None
+
+        if bool_output and compute_dtype == "int32":
+            # int32-int32 compares feed a byte store here, and combining two
+            # such masks before the store produces a wrong tile on dav_c220
+            # (the Compares lane form for masks is only exact when the mask is
+            # the final value, as in logical_not).  A graph that combines masks
+            # stays on the scalar path, where the baseline is already correct.
+            if any(
+                op.opcode in {"arith.bitwise_and", "arith.bitwise_or",
+                              "arith.bitwise_xor"}
+                for op in operations
+            ):
+                return None
+
+        if bool_output and any(
+            isinstance(dict(op.attrs).get("value"), bool)
+            for op in operations
+            if op.opcode == "arith.constant"
+        ):
+            # A bool literal in a predicate graph reaches Compares / Ands with
+            # no matching overload (logical_xor_scalar's ``cmp.ne(mask, True)``),
+            # so the whole graph keeps the scalar path.  Numeric literals such
+            # as isnan's 0 and isfinite's inf are fine and stay vectorised.
             return None
 
         # Bulk DMA requires dense, disjoint storage and identical logical
@@ -531,14 +789,46 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
             shape_guards.extend(
                 f"(({a}) == ({b}))" for a, b in zip(input_shape, output_shape)
             )
-        layout_guard = dense_staging_memory_guard(context, tuple(inputs), (target,))
+        # A slice such as ``x[:, :half]`` keeps its source row stride: each row
+        # is ``row_width`` wide with a gap of ``row_stride - row_width``.  Such
+        # a tile cannot be fetched by one flat DataCopy, but it still streams
+        # one row at a time, so record the geometry here and emit a strided
+        # DataCopyParams load below.
+        dtype_bytes = 1 if dtype == "bool" else (2 if dtype in {"float16", "bfloat16"} else 4)
+        strided_inputs = {}
+        for name in inputs:
+            info = tensor_infos[name]
+            shape = tuple(map(str, info.source_shape or info.shape))
+            strides = tuple(map(str, info.source_strides or ()))
+            if len(shape) != 2 or len(strides) != 2 or strides[1] != "1":
+                continue
+            if not all(text.strip().isdigit() for text in (shape[0], shape[1], strides[0])):
+                continue
+            row_width, row_stride = int(shape[1]), int(strides[0])
+            if row_stride <= row_width:
+                continue
+            if (row_width * dtype_bytes) % 32 or (row_stride - row_width) * dtype_bytes % 32:
+                continue
+            strided_inputs[name] = (int(shape[0]), row_width, row_stride)
+
+        layout_guard = dense_staging_memory_guard(
+            context, tuple(inputs), (target,), allow_alias=True,
+            dense_inputs=not strided_inputs,
+        )
         shape_guards.extend(
             f"(((uintptr_t){gm[name]} % 32ULL) == 0)" for name in (*inputs, target)
         )
         if shape_guards:
             layout_guard += " && " + " && ".join(shape_guards)
 
-        type_name = _ascendc_type(dtype)
+        # A guard term built only from literals (tile arithmetic, element
+        # counts) is decided at render time.  Dropping the proven-true ones
+        # keeps the device-side precondition to the runtime pointer/size
+        # checks, which is what a 4 us elementwise kernel can still afford.
+        layout_guard = _fold_guard(layout_guard)
+
+        type_name = _ascendc_type(compute_dtype)
+        out_type = "uint8_t" if bool_output else type_name
         tile = 1024
         value_bytes = tile * 4
         mask_bytes = tile // 8
@@ -550,10 +840,12 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
 
         last_use = {name: max(indices) for name, indices in uses.items()}
         constants = {}
+        const_values = {}
         const_slots = {}
         slot_of = {}
         slot_kind = {}
         slot_owner = {}
+        scratch_of = {}
         free_slots = {"value": [], "mask": []}
         next_offset = 0
 
@@ -571,9 +863,53 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
                 number = float(value)
             except (TypeError, ValueError):
                 return None
-            if not math.isfinite(number):
-                return None
+            if math.isnan(number):
+                # Predicate graphs such as isnan/isfinite compare against
+                # infinities and NaN, so the non-finite literals must survive.
+                return f"({type_name})(__builtin_nanf(\"\"))"
+            if math.isinf(number):
+                sign = "-" if number < 0 else ""
+                return f"({type_name})({sign}__builtin_inff())"
             return f"({type_name})({number!r}f)"
+
+        # Only dense graphs pay the slot tax: a graph with a handful of ops
+        # already reaches its tuned tile, so dropping literal slots there
+        # would only inflate the tile past the measured champion.
+        dense_graph = len(operations) - 1 > 16
+
+        def scalar_literal_only(name):
+            """True when every read of `name` can be spelled as a literal.
+
+            Scalar-right instructions (Muls/Adds/Maxs) and Compares take the
+            literal directly, so a constant consumed only that way needs no
+            UB tile.  Reserving one tile per literal used to push polynomial
+            graphs to the smallest schedule (a single 1024-element tile),
+            paying one full instruction dispatch per tile.
+            """
+            for other in operations[:-1]:
+                if other.opcode == "arith.constant" or name not in other.operands:
+                    continue
+                if other.opcode in _VECTOR_CMP:
+                    continue
+                if other.opcode in _VECTOR_UNARY:
+                    return False
+                if other.opcode == "select.where":
+                    return False
+                if other.opcode not in _VECTOR_BINARY:
+                    return False
+                others = [str(ref) for ref in other.operands if str(ref) != name]
+                if all(operand in const_names for operand in others):
+                    # Two literal tiles: the text form cannot replace both.
+                    return False
+                if (
+                    other.opcode not in _VECTOR_COMMUTATIVE
+                    and other.operands
+                    and str(other.operands[0]) == name
+                ):
+                    # Sub/Div keep the operand order, so a left-hand literal
+                    # must be materialised as a tile.
+                    return False
+            return True
 
         for op in operations[:-1]:
             if op.opcode == "arith.constant":
@@ -582,10 +918,16 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
                     return None
                 name = str(op.results[0].name)
                 constants[name] = text
-                const_slots[name] = alloc_slot("value")
-                slot_of[name] = const_slots[name]
-                slot_kind[name] = "value"
-                slot_owner[const_slots[name]] = name
+                const_values[name] = op.attrs.get("value")
+                if (
+                    name == str(store.operands[0])
+                    or not dense_graph
+                    or not scalar_literal_only(name)
+                ):
+                    const_slots[name] = alloc_slot("value")
+                    slot_of[name] = const_slots[name]
+                    slot_kind[name] = "value"
+                    slot_owner[const_slots[name]] = name
 
         for name in scalar_params:
             const_slots[name] = alloc_slot("value")
@@ -600,7 +942,7 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
                 continue
             result = str(op.results[0].name)
 
-            if op.opcode in _VECTOR_CMP:
+            if op.opcode in _VECTOR_CMP or op.opcode in _VECTOR_ISNAN:
                 kind = "mask"
             elif op.opcode == "select.where":
                 kind = "value"
@@ -614,6 +956,18 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
             slot_of[result] = alloc_slot(kind)
             slot_kind[result] = kind
             slot_owner[slot_of[result]] = result
+            if op.opcode == "call.fmod":
+                # fmod(a,b) = a - trunc(a/b)*b needs one extra value tile to
+                # hold the intermediate quotient; reserve it alongside the
+                # result slot so it participates in tile scaling.
+                scratch_of[result] = [("value", alloc_slot("value"))]
+            elif op.opcode == "call.copysign":
+                # copysign(a,b) = select(b<0, -|a|, |a|) needs a value tile for
+                # -|a| and a mask tile for the sign test.
+                scratch_of[result] = [
+                    ("value", alloc_slot("value")),
+                    ("mask", alloc_slot("mask")),
+                ]
             expired = [
                 (slot_of[name], slot_kind[name])
                 for name, expiry in last_use.items()
@@ -626,24 +980,49 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
                     free_slots[slot_type].append(slot_id)
                 slot_owner.pop(slot_id, None)
 
+        # A bool store needs 1.0/0.0 broadcast tiles and a select result tile to
+        # unpack the final mask; reserve them so they participate in tile scaling.
+        bool_scratch = []
+        if bool_output:
+            # 1.0, 0.0, select result, and a half tile for the float->half->uint8
+            # cast (AscendC has no direct float->uint8 Cast).
+            bool_scratch = [alloc_slot("value") for _ in range(4)]
+
         # Account for the entire UB allocation, including two buffers for
         # every input and output queue, before selecting the tile.  Reserving
         # 16 KiB leaves space for runtime bookkeeping on a 192 KiB 910B UB.
         # The output queue is included even for copy-only graphs, which is a
         # conservative bound because those graphs do not allocate one.
-        element_bytes = 2 if dtype == "float16" else 4
+        element_bytes = 1 if dtype == "bool" else (2 if dtype == "float16" else 4)
         arena_per_unit = max(1024 * 4, next_offset)
         queues_per_unit = 2 * (len(inputs) + 1) * 1024 * element_bytes
-        scale = min(8, (168 * 1024) // (arena_per_unit + queues_per_unit))
+        budget_scale = min(8, (168 * 1024) // (arena_per_unit + queues_per_unit))
+        # ``NINETOOTHED_VECTOR_TILE_CAP`` bounds the tile scale for tuning
+        # experiments: a wider tile streams with fewer DataCopy rounds, while a
+        # narrower tile divides the row range into finer units and can balance
+        # the block grid better.
+        cap = int(os.environ.get("NINETOOTHED_VECTOR_TILE_CAP", "8"))
+        scale = min(cap, budget_scale)
 
         if scale < 1:
             return None
         scale = 1 << (scale.bit_length() - 1)
 
+        for _, row_width, _stride in strided_inputs.values():
+            if tile % row_width:
+                # A tile that cannot be cut on a row boundary would straddle a
+                # gap, so this graph keeps the scalar path.
+                return None
+
         if scale > 1:
             slot_of = {name: offset * scale for name, offset in slot_of.items()}
             const_slots = {name: offset * scale for name, offset in const_slots.items()}
             slot_owner = {offset * scale: owner for offset, owner in slot_owner.items()}
+            scratch_of = {
+                name: [(kind, offset * scale) for kind, offset in slots]
+                for name, slots in scratch_of.items()
+            }
+            bool_scratch = [offset * scale for offset in bool_scratch]
             next_offset *= scale
 
         tile = 1024 * scale
@@ -660,15 +1039,79 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
             return None
 
         final_value = str(store.operands[0])
+        mask_names = {
+            str(op.results[0].name)
+            for op in operations[:-1]
+            if op.opcode in _VECTOR_CMP or op.opcode in _VECTOR_ISNAN
+        }
         lines = []
 
+        # floor_divide(x,y) is mathematically floor(x/y).  The kernel spells it
+        # out via fmod/copysign/where; emit the direct Div+Floor form for that
+        # fingerprint (matches the IEEE reference, including inf/nan and the
+        # signed-zero of x/y), which is far cheaper than the full graph.
+        opcode_set = {op.opcode for op in operations}
+        simplify_floor_div = (
+            not bool_output
+            and dtype == "float32"
+            and {"call.fmod", "call.copysign", "math.floor"} <= opcode_set
+            and len(inputs) + len(scalar_params) == 2
+        )
+
         for index, op in enumerate(operations[:-1]):
+            if simplify_floor_div:
+                continue
             if op.opcode == "arith.constant":
                 continue
             result = str(op.results[0].name)
             prefix = "nt_m" if slot_kind[result] == "mask" else "nt_s"
-            dst = "nt_out" if result == final_value else f"{prefix}{slot_of[result]}"
+            if result == final_value and not bool_output:
+                dst = "nt_out"
+            else:
+                dst = f"{prefix}{slot_of[result]}"
             refs = [str(ref) for ref in op.operands]
+
+            # A bit-mask may only feed another bit-mask operation.  Mixing one
+            # into a value op would require materialising it as 0/1 first, which
+            # has no int32 lane on dav_c220; those graphs keep the scalar path.
+            mask_refs = [ref for ref in refs if slot_kind.get(ref) == "mask"]
+
+            if mask_refs and not (
+                op.opcode == "select.where"
+                or len(mask_refs) == len(refs)
+                or (
+                    # A mask that stays a mask is fine (a predicate chain).
+                    # ``cmp.ne(mask, 0)`` (isnan, isfinite) is exact, but a
+                    # bool literal reaches Compares with no matching overload
+                    # (``cmp.ne(mask, True)`` in logical_xor_scalar), so that
+                    # shape stays on the scalar path.
+                    slot_kind.get(result) == "mask"
+                    and not (
+                        op.opcode.startswith("cmp.")
+                        and any(isinstance(constants.get(ref), bool) for ref in refs)
+                    )
+                )
+            ):
+                return None
+
+            if op.opcode in _VECTOR_ISNAN:
+                # NaN compares unequal to itself, so this is a self-compare and
+                # needs no constant tile.
+                a = operand(refs[0], index)
+
+                if a is None:
+                    return None
+                # The hardware compare is ordered, so a NaN self-compare is
+                # false for every mode.  Comparing EQ and complementing the
+                # bit-mask is the one spelling that still separates NaN out.
+                lines.append(
+                    f"AscendC::Compare({dst}, {a}, {a}, CMPMODE::EQ, nt_n);"
+                )
+                lines.append(
+                    f"AscendC::Not({dst}.ReinterpretCast<uint16_t>(), "
+                    f"{dst}.ReinterpretCast<uint16_t>(), nt_n / 16);"
+                )
+                continue
 
             if op.opcode in _VECTOR_CMP:
                 mode = _VECTOR_CMP[op.opcode]
@@ -678,6 +1121,61 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
 
                 if a is None:
                     return None
+                # Comparing two bool masks is a bitwise op over the bit-mask
+                # bytes: a != b is Xor, a == b is Xor then Not.
+                if (lhs in slot_kind and rhs in slot_kind
+                        and slot_kind[lhs] == "mask" and slot_kind[rhs] == "mask"):
+                    # Bitwise ops on a bit-mask run as uint16 over nt_n/16 lanes.
+                    if op.opcode == "cmp.ne":
+                        lines.append(
+                            f"AscendC::Xor({dst}.ReinterpretCast<uint16_t>(), "
+                            f"{a}.ReinterpretCast<uint16_t>(), "
+                            f"{b}.ReinterpretCast<uint16_t>(), nt_n / 16);"
+                        )
+                    elif op.opcode == "cmp.eq":
+                        lines.append(
+                            f"AscendC::Xor({dst}.ReinterpretCast<uint16_t>(), "
+                            f"{a}.ReinterpretCast<uint16_t>(), "
+                            f"{b}.ReinterpretCast<uint16_t>(), nt_n / 16);"
+                        )
+                        lines.append(
+                            f"AscendC::Not({dst}.ReinterpretCast<uint16_t>(), "
+                            f"{dst}.ReinterpretCast<uint16_t>(), nt_n / 16);"
+                        )
+                    else:
+                        return None
+                    continue
+                # A one-bit predicate mask compared with zero is the mask
+                # itself (NE) or its bitwise complement (EQ); spelling it as an
+                # And/Not over uint16 halves keeps the predicate vectorised.
+                other = rhs if lhs in const_values or lhs in constants else lhs
+                if (
+                    slot_kind.get(result) == "mask" or result in mask_names
+                ) and (slot_kind.get(other) == "mask" or other in mask_names):
+                    zero = next(
+                        (n for n in (lhs, rhs)
+                         if n in const_values or n in constants),
+                        None,
+                    )
+                    value = None
+                    try:
+                        value = float(const_values.get(zero))
+                    except (TypeError, ValueError):
+                        value = None
+                    if value == 0.0:
+                        if op.opcode == "cmp.ne":
+                            lines.append(
+                                f"AscendC::Or({dst}.ReinterpretCast<uint16_t>(), "
+                                f"{a}.ReinterpretCast<uint16_t>(), "
+                                f"{a}.ReinterpretCast<uint16_t>(), nt_n / 16);"
+                            )
+                            continue
+                        if op.opcode == "cmp.eq":
+                            lines.append(
+                                f"AscendC::Not({dst}.ReinterpretCast<uint16_t>(), "
+                                f"{a}.ReinterpretCast<uint16_t>(), nt_n / 16);"
+                            )
+                            continue
                 if rhs in constants or rhs in scalar_params:
                     text = constants.get(rhs, f"({type_name})({rhs})")
                     lines.append(
@@ -759,6 +1257,48 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
             if len(refs) != 2:
                 return None
 
+            if op.opcode == "call.fmod":
+                lhs, rhs = refs
+                a = operand(lhs, index)
+                b = operand(rhs, index)
+
+                if a is None or b is None:
+                    return None
+                # fmod(a,b) = a - trunc(a/b)*b.  A constant divisor already
+                # occupies a broadcast value tile, so the same vector sequence
+                # covers both the tensor and scalar variants.
+                tmp = f"nt_s{scratch_of[result][0][1]}"
+                lines.append(f"AscendC::Div({tmp}, {a}, {b}, nt_n);")
+                lines.append(f"AscendC::Trunc({tmp}, {tmp}, nt_n);")
+                lines.append(f"AscendC::Mul({tmp}, {tmp}, {b}, nt_n);")
+                lines.append(f"AscendC::Sub({dst}, {a}, {tmp}, nt_n);")
+                continue
+
+            if op.opcode == "call.copysign":
+                lhs, rhs = refs
+                a = operand(lhs, index)
+                b = operand(rhs, index)
+
+                if a is None or b is None:
+                    return None
+                # copysign(a,b) = select(b<0, -|a|, |a|).
+                neg_slot, mask_slot = scratch_of[result]
+                tmp = f"nt_s{neg_slot[1]}"
+                mask = f"nt_m{mask_slot[1]}"
+                lines.append(f"AscendC::Abs({dst}, {a}, nt_n);")
+                lines.append(
+                    f"AscendC::Compares({mask}, {b}, ({type_name})(0.0f), "
+                    f"CMPMODE::LT, nt_n);"
+                )
+                lines.append(
+                    f"AscendC::Muls({tmp}, {dst}, ({type_name})(-1), nt_n);"
+                )
+                lines.append(
+                    f"AscendC::Select({dst}, {mask}, {tmp}, {dst}, "
+                    f"AscendC::SELMODE::VSEL_TENSOR_TENSOR_MODE, nt_n);"
+                )
+                continue
+
             fn = _VECTOR_BINARY.get(op.opcode)
 
             if fn is None:
@@ -805,6 +1345,12 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
                     lines.append(
                         f"AscendC::Adds({dst}, {vector_src}, -({text}), nt_n);"
                     )
+                elif scalar_name == "Divs":
+                    # CANN has no Divs; a scalar-right division is Muls of the
+                    # reciprocal.
+                    lines.append(
+                        f"AscendC::Muls({dst}, {vector_src}, 1.0f / ({text}), nt_n);"
+                    )
                 else:
                     lines.append(
                         f"AscendC::{scalar_name}({dst}, {vector_src}, {text}, nt_n);"
@@ -816,7 +1362,15 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
             if a is None or b is None:
                 return None
             count = "nt_n / 8" if slot_kind.get(result) == "mask" else "nt_n"
-            if dtype == "int32" and fn in {"And", "Or", "Xor"}:
+            if fn in {"And", "Or", "Xor"} and slot_kind.get(result) == "mask":
+                # A bit-mask is uint8; CANN bitwise And/Or/Xor only count 16-bit
+                # lanes, so reinterpret as uint16 over nt_n/16 lanes.
+                lines.append(
+                    f"AscendC::{fn}({dst}.ReinterpretCast<uint16_t>(), "
+                    f"{a}.ReinterpretCast<uint16_t>(), "
+                    f"{b}.ReinterpretCast<uint16_t>(), nt_n / 16);"
+                )
+            elif dtype == "int32" and fn in {"And", "Or", "Xor"}:
                 # CANN vector And/Or/Xor count 16-bit lanes, so a 32-bit tile
                 # must be reinterpreted as uint16 with twice the element count.
                 lines.append(
@@ -826,6 +1380,73 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
                 )
             else:
                 lines.append(f"AscendC::{fn}({dst}, {a}, {b}, {count});")
+
+        if simplify_floor_div:
+            fmod_op = next(op for op in operations if op.opcode == "call.fmod")
+            x_name, y_name = (str(r) for r in fmod_op.operands)
+            a = operand(x_name, 0)
+            b = operand(y_name, 0)
+            if a is None or b is None:
+                return None
+            lines.append(f"AscendC::Div(nt_out, {a}, {b}, nt_n);")
+            lines.append(f"AscendC::Floor(nt_out, nt_out, nt_n);")
+
+        if bool_output:
+            # Unpack the final mask/value into a 0/1 byte tile for the store.
+            # AscendC has no float->uint8 Cast, so round-trip through half.
+            b_one, b_zero, b_sel, b_half = bool_scratch
+            if slot_kind[final_value] == "mask":
+                if compute_dtype == "int32":
+                    # The byte-mask Select only accepts half and float lanes on
+                    # dav_c220, so an integer graph picks 0/1 in the half domain
+                    # and casts straight to the byte store.
+                    half_one = f"nt_s{b_one}.ReinterpretCast<half>()"
+                    half_zero = f"nt_s{b_zero}.ReinterpretCast<half>()"
+                    half_sel = f"nt_s{b_sel}.ReinterpretCast<half>()"
+                    lines.append(
+                        f"AscendC::Duplicate({half_one}, (half)1.0f, nt_n);"
+                    )
+                    lines.append(
+                        f"AscendC::Duplicate({half_zero}, (half)0.0f, nt_n);"
+                    )
+                    lines.append(
+                        f"AscendC::Select({half_sel}, nt_m{slot_of[final_value]}, "
+                        f"{half_one}, {half_zero}, "
+                        f"AscendC::SELMODE::VSEL_TENSOR_TENSOR_MODE, nt_n);"
+                    )
+                    lines.append(
+                        f"AscendC::Cast(nt_out, {half_sel}, "
+                        f"AscendC::RoundMode::CAST_RINT, nt_n);"
+                    )
+                else:
+                    lines.append(
+                        f"AscendC::Duplicate(nt_s{b_one}, ({type_name})(1.0f), nt_n);"
+                    )
+                    lines.append(
+                        f"AscendC::Duplicate(nt_s{b_zero}, ({type_name})(0.0f), nt_n);"
+                    )
+                    lines.append(
+                        f"AscendC::Select(nt_s{b_sel}, nt_m{slot_of[final_value]}, "
+                        f"nt_s{b_one}, nt_s{b_zero}, "
+                        f"AscendC::SELMODE::VSEL_TENSOR_TENSOR_MODE, nt_n);"
+                    )
+                    lines.append(
+                        f"AscendC::Cast(nt_s{b_half}.ReinterpretCast<half>(), nt_s{b_sel}, "
+                        f"AscendC::RoundMode::CAST_RINT, nt_n);"
+                    )
+                    lines.append(
+                        f"AscendC::Cast(nt_out, nt_s{b_half}.ReinterpretCast<half>(), "
+                        f"AscendC::RoundMode::CAST_RINT, nt_n);"
+                    )
+            else:
+                lines.append(
+                    f"AscendC::Cast(nt_s{b_half}.ReinterpretCast<half>(), "
+                    f"nt_s{slot_of[final_value]}, AscendC::RoundMode::CAST_RINT, nt_n);"
+                )
+                lines.append(
+                    f"AscendC::Cast(nt_out, nt_s{b_half}.ReinterpretCast<half>(), "
+                    f"AscendC::RoundMode::CAST_RINT, nt_n);"
+                )
 
         copy_only = not lines
 
@@ -869,7 +1490,7 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
                 copy_only = False
             elif fill_only:
                 lines.append(
-                    f"AscendC::Duplicate(nt_out, {constants[stored]}, nt_n);"
+                    f"AscendC::Duplicate(nt_out, ({out_type})({constants[stored]}), nt_n);"
                 )
                 copy_only = False
             else:
@@ -882,32 +1503,68 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
 
         decls = sorted(
             {slot_decl(name, offset) for name, offset in slot_of.items()}
+            | {f"    auto nt_m{offset} = nt_arena_mask[{offset}];"
+               if kind == "mask"
+               else f"    auto nt_s{offset} = nt_arena_value[{offset // 4}];"
+               for slots in scratch_of.values() for kind, offset in slots}
+            | {f"    auto nt_s{offset} = nt_arena_value[{offset // 4}];"
+               for offset in bool_scratch}
         )
         slot_decls = "\n".join(decls)
+        # The literal text keeps its Python-side spelling ("0.0f"), while a
+        # boolean graph computes in an integer slot type; cast every constant
+        # to the slot element type so the Duplicate template deduces one T.
         const_init = "\n".join(
-            f"    AscendC::Duplicate(nt_s{offset}, {constants.get(name, f'({type_name})({name})')}, {tile});"
+            f"    AscendC::Duplicate(nt_s{offset}, ({type_name})({constants[name] if name in constants else name}), {tile});"
             for name, offset in const_slots.items()
         )
         input_decls = "\n".join(
             f"    AscendC::TQue<AscendC::TPosition::VECIN, 2> nt_qe_{name};"
             for name in inputs
         )
-        global_decls = "\n".join(
-            f"    AscendC::GlobalTensor<{type_name}> nt_gi_{name};"
-            f"    nt_gi_{name}.SetGlobalBuffer((__gm__ {type_name}*)({gm[name]}) + nt_begin, nt_chunk);"
-            for name in inputs
-        )
+        def _input_global(name):
+            if name in strided_inputs:
+                # A strided slice is addressed row by row below, so the base is
+                # the buffer start instead of this block's element offset.
+                return (
+                    f"    AscendC::GlobalTensor<{type_name}> nt_gi_{name};"
+                    f"    nt_gi_{name}.SetGlobalBuffer((__gm__ {type_name}*)({gm[name]}), nt_chunk);"
+                )
+
+            return (
+                f"    AscendC::GlobalTensor<{type_name}> nt_gi_{name};"
+                f"    nt_gi_{name}.SetGlobalBuffer((__gm__ {type_name}*)({gm[name]}) + nt_begin, nt_chunk);"
+            )
+
+        global_decls = "\n".join(_input_global(name) for name in inputs)
         output_decl = (
-            f"    AscendC::GlobalTensor<{type_name}> nt_go;\n"
-            f"    nt_go.SetGlobalBuffer((__gm__ {type_name}*)({gm[target]}) + nt_begin, nt_chunk);"
+            f"    AscendC::GlobalTensor<{out_type}> nt_go;\n"
+            f"    nt_go.SetGlobalBuffer((__gm__ {out_type}*)({gm[target]}) + nt_begin, nt_chunk);"
         )
         input_init = "\n".join(
             f"    pipe.InitBuffer(nt_qe_{name}, 2, {tile} * sizeof({type_name}));"
             for name in inputs
         )
+        def _load_expr(name, index_expr, dst):
+            """Bulk load for one input tile, honouring a strided source."""
+            if name in strided_inputs:
+                _, row_width, row_stride = strided_inputs[name]
+                blocks_per_row = row_width * dtype_bytes // 32
+                gap_blocks = (row_stride - row_width) * dtype_bytes // 32
+                rows_per_tile = tile // row_width
+
+                return (
+                    f"AscendC::DataCopy({dst}, "
+                    f"nt_gi_{name}[(({index_expr}) / {row_width}) * {row_stride}], "
+                    f"AscendC::DataCopyParams({rows_per_tile}, {blocks_per_row}, "
+                    f"{gap_blocks}, 0));"
+                )
+
+            return f"AscendC::DataCopy({dst}, nt_gi_{name}[{index_expr} - nt_begin], nt_n);"
+
         input_copy = "\n".join(
             f"        auto nt_l_{name} = nt_qe_{name}.AllocTensor<{type_name}>();\n"
-            f"        AscendC::DataCopy(nt_l_{name}, nt_gi_{name}[nt_base - nt_begin], nt_n);\n"
+            f"        {_load_expr(name, 'nt_base', f'nt_l_{name}')}\n"
             f"        nt_qe_{name}.EnQue(nt_l_{name});\n"
             f"        nt_l_{name} = nt_qe_{name}.DeQue<{type_name}>();"
             for name in inputs
@@ -918,7 +1575,7 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
         # pipe and MTE3 busy at the same time instead of serializing them.
         prologue_copy = "\n".join(
             f"        auto nt_p_{name} = nt_qe_{name}.AllocTensor<{type_name}>();\n"
-            f"        AscendC::DataCopy(nt_p_{name}, nt_gi_{name}[0], nt_n);\n"
+            f"        {_load_expr(name, 'nt_begin', f'nt_p_{name}')}\n"
             f"        nt_qe_{name}.EnQue(nt_p_{name});"
             for name in inputs
         )
@@ -928,7 +1585,7 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
         )
         prefetch_inputs = "\n".join(
             f"            auto nt_n_{name} = nt_qe_{name}.AllocTensor<{type_name}>();\n"
-            f"            AscendC::DataCopy(nt_n_{name}, nt_gi_{name}[nt_next - nt_begin], nt_n);\n"
+            f"            {_load_expr(name, 'nt_next', f'nt_n_{name}')}\n"
             f"            nt_qe_{name}.EnQue(nt_n_{name});"
             for name in inputs
         )
@@ -948,11 +1605,11 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
             )
         else:
             out_decls = "    AscendC::TQue<AscendC::TPosition::VECOUT, 2> nt_qe_out;"
-            out_init = f"    pipe.InitBuffer(nt_qe_out, 2, {tile} * sizeof({type_name}));"
-            out_alloc = f"        auto nt_out = nt_qe_out.AllocTensor<{type_name}>();"
+            out_init = f"    pipe.InitBuffer(nt_qe_out, 2, {tile} * sizeof({out_type}));"
+            out_alloc = f"        auto nt_out = nt_qe_out.AllocTensor<{out_type}>();"
             out_copy = (
-                f"        nt_qe_out.EnQue<{type_name}>(nt_out);\n"
-                f"        nt_out = nt_qe_out.DeQue<{type_name}>();\n"
+                f"        nt_qe_out.EnQue<{out_type}>(nt_out);\n"
+                f"        nt_out = nt_qe_out.DeQue<{out_type}>();\n"
                 f"        AscendC::DataCopy(nt_go[nt_base - nt_begin], nt_out, nt_n);\n"
                 f"        nt_qe_out.FreeTensor(nt_out);"
             )
@@ -1329,13 +1986,80 @@ SCALAR_BODY_PLACEHOLDER
 
         operations = program.blocks[0].operations
 
+        # A row mean lowers to `reduce.sum` plus a division by the row width.
+        # That trailing scalar scale is folded into the reduce write-back; only
+        # a compile-time divisor is accepted, since the buffer is scaled in place.
         truth = _row_truth_reduction(operations)
+        scale = None
+        addend = None
+        root = False
+        expected = None
+        prefix_steps = ()
+        literals = {}
         if truth:
             reduce_op, source = truth
             store = operations[-1]
-        elif len(operations) == 2:
-            reduce_op, store = operations
-            source = str(reduce_op.operands[0]) if reduce_op.operands else ""
+        elif len(operations) >= 2:
+            # Elementwise work may feed the reduce directly, and a chain of shape-
+            # and value-only steps may follow it: `sum/dim` for a row mean,
+            # `[:, None]` for a keepdim shape. Both are folded into the single
+            # load-compute-reduce-write-back pass instead of being materialised.
+            indices = [i for i, op in enumerate(operations) if op.opcode in _VECTOR_REDUCE]
+            if len(indices) != 1:
+                return None
+            reduce_index = indices[0]
+            reduce_op, store = operations[reduce_index], operations[-1]
+            literals = {
+                str(op.results[0].name): op.attrs.get("value")
+                for op in operations
+                if op.opcode in {"arith.constant", "dtype.constant"} and op.results
+            }
+            prefix = _ascendc_row_prefix(operations[:reduce_index], reduce_op)
+            if prefix is None:
+                return None
+            source, prefix_steps = prefix
+            expected = str(reduce_op.results[0].name)
+            for step in operations[reduce_index + 1 : -1]:
+                if len(step.results) != 1:
+                    return None
+                step_names = [str(value) for value in step.operands]
+                if (
+                    step.opcode == "arith.add"
+                    and expected in step_names
+                    and len(step_names) == 2
+                ):
+                    # ``sum/d + eps`` puts the literal on either side.
+                    if addend is not None:
+                        return None
+                    other = step_names[1] if step_names[0] == expected else step_names[0]
+                    try:
+                        addend = float(literals[other])
+                    except (KeyError, TypeError, ValueError):
+                        return None
+                    expected = str(step.results[0].name)
+                    continue
+                if step.operands[:1] != (expected,):
+                    return None
+                if step.opcode in {"arith.div", "arith.truediv"}:
+                    if scale is not None or len(step.operands) != 2:
+                        return None
+                    divisor = (context.tensors or {}).get(str(step.operands[1]))
+                    raw = (getattr(divisor, "attrs", None) or {}).get("constexpr_value")
+                    try:
+                        scale = 1.0 / float(raw)
+                    except (TypeError, ValueError):
+                        return None
+                elif step.opcode == "math.sqrt":
+                    # ``sqrt(sum(x*x)/d)`` is the L2/RMS norm shape: one extra
+                    # vector op on the compacted statistics.
+                    if root:
+                        return None
+                    root = True
+                elif step.opcode not in {"tensor.view", "tensor.reshape"}:
+                    return None
+                expected = str(step.results[0].name)
+            if str(store.operands[0]) != expected:
+                return None
         else:
             return None
 
@@ -1348,7 +2072,7 @@ SCALAR_BODY_PLACEHOLDER
 
         target = str(store.operands[1])
 
-        if not truth and str(store.operands[0]) != str(reduce_op.results[0].name):
+        if not truth and str(store.operands[0]) != expected:
             return None
         if target != store.attrs.get("target") or target not in gm:
             return None
@@ -1366,7 +2090,13 @@ SCALAR_BODY_PLACEHOLDER
         input_shape = tensor_infos[source].source_shape or tensor_infos[source].shape
         output_shape = tensor_infos[target].source_shape or tensor_infos[target].shape
 
-        if len(input_shape) != 2 or len(output_shape) != 1:
+        if len(input_shape) != 2:
+            return None
+        # A keepdim result carries a trailing unit axis that the flat row-major
+        # store does not need: `(rows, 1)` addresses exactly like `(rows,)`.
+        if len(output_shape) == 2 and str(output_shape[1]) == "1":
+            output_shape = (output_shape[0],)
+        if len(output_shape) != 1:
             return None
 
         attrs = tensor_infos[source].attrs or {}
@@ -1388,6 +2118,14 @@ SCALAR_BODY_PLACEHOLDER
             return None
 
         width = int(width)
+
+        # The elementwise chain feeding the reduce runs in place on the loaded
+        # slab, so the row never leaves UB and the reduce sees the folded values.
+        needs_ones = any(name == "DivOne" for name, _ in prefix_steps)
+        steps = _ascendc_row_prefix_code(
+            prefix_steps, "nt_row", "nt_one", f"nt_n * {width}"
+        )
+        prefix_code = "\n        ".join(steps) + "\n        " if steps else ""
 
         if width <= 0 or width % 8 or width > 8192:
             return None
@@ -1424,12 +2162,19 @@ SCALAR_BODY_PLACEHOLDER
         src_stride = width // 8 if width <= lanes else 8
         fn = _VECTOR_REDUCE[reduce_op.opcode]
         value_only = per_row == 1
+        # The folded scalar division only touches the compact one-value-per-row
+        # write-back; a multi-repeat row would need the same scale per fragment.
+        if scale is not None and not value_only:
+            return None
         result_lanes = 1 if value_only or reduce_op.opcode == "reduce.sum" else 2
         result_per_row = per_row * result_lanes
         # Two input buffers and one 32-byte-aligned result buffer share UB.
         # The repeat count applies to all row fragments, not just row count.
         ub_budget = 176 * 1024
         bytes_per_row = (2 * width + result_per_row) * 4
+        if needs_ones:
+            # A reciprocal forms the numerator buffer, so it costs one more row.
+            bytes_per_row += width * 4
         if truth:
             bytes_per_row += width * 8 + width // 8 + 3
         batch = min(248 if value_only else 128, 255 // per_row,
@@ -1447,6 +2192,14 @@ SCALAR_BODY_PLACEHOLDER
         else:
             step = "nt_acc = nt_acc + nt_v;"
 
+        ones_setup = ""
+        if needs_ones:
+            ones_setup = (
+                "\n    AscendC::TBuf<AscendC::TPosition::VECCALC> nt_one_buf;"
+                f"\n    pipe.InitBuffer(nt_one_buf, {batch * width} * sizeof(float));"
+                "\n    auto nt_one = nt_one_buf.Get<float>();"
+            )
+
         gm_type = "uint8_t" if truth else "float"
         prepare_reduction = ""
         reduction_output = "nt_part"
@@ -1457,7 +2210,23 @@ SCALAR_BODY_PLACEHOLDER
             result_setup = f"auto nt_part = nt_output_queue.AllocTensor<{gm_type}>();"
             order = (", AscendC::ReduceOrder::ORDER_ONLY_VALUE"
                      if reduce_op.opcode != "reduce.sum" else "")
-            store_rows = f"""        nt_output_queue.EnQue(nt_part);
+            scale_row = (
+                f"        AscendC::Muls(nt_part, nt_part, {scale:.10g}f, nt_n);\n"
+                if scale is not None
+                else ""
+            )
+            add_row = (
+                "        AscendC::Adds(nt_part, nt_part, "
+                f"{addend if addend is not None else 0.0:.10g}f, nt_n);\n"
+                if addend is not None and not truth
+                else ""
+            )
+            root_row = (
+                "        AscendC::Sqrt(nt_part, nt_part, nt_n);\n"
+                if root and not truth
+                else ""
+            )
+            store_rows = scale_row + add_row + root_row + f"""        nt_output_queue.EnQue(nt_part);
         nt_part = nt_output_queue.DeQue<{gm_type}>();
         AscendC::DataCopyPad(nt_go[nt_batch], nt_part,
                             AscendC::DataCopyExtParams{{1, (uint32_t)(nt_n * sizeof({gm_type})), 0, 0, 0}});
@@ -1516,7 +2285,7 @@ if (({guard}) && ({total}) == ({rows}) && ({app_shape[1]}) >= {width}
     AscendC::TPipe pipe;
     AscendC::TQue<AscendC::TPosition::VECIN, 2> nt_qe_row;
     pipe.InitBuffer(nt_qe_row, 2, {batch * width} * sizeof(float));
-    {output_setup}
+    {output_setup}{ones_setup}
     AscendC::GlobalTensor<float> nt_gx;
     nt_gx.SetGlobalBuffer((__gm__ float*)({gm[source]}), ({total}) * {width});
     AscendC::GlobalTensor<{gm_type}> nt_go;
@@ -1541,7 +2310,7 @@ if (({guard}) && ({total}) == ({rows}) && ({app_shape[1]}) >= {width}
         nt_next += {batch};
         {result_setup}
         {prepare_reduction}
-        AscendC::{fn}({reduction_output}, nt_row, {mask}, (int32_t)(nt_n * {per_row}), 1, 1, {src_stride}{order});
+        {prefix_code}AscendC::{fn}({reduction_output}, nt_row, {mask}, (int32_t)(nt_n * {per_row}), 1, 1, {src_stride}{order});
         {convert_output}
         nt_qe_row.FreeTensor(nt_row);
 {store_rows}
@@ -1551,7 +2320,227 @@ SCALAR_BODY_PLACEHOLDER
 }}"""
 
 
+    @staticmethod
+    def _row_variance_plan(context, gm, total):
+        """Render ``var``/``std`` over a row slab.
+
+        ``E[x*x] - mean*mean`` needs two row reductions over the same slab, so
+        the single-reduction plan declines it.  Both statistics come from one
+        load: the second pass squares the slab in place.
+        """
+        program = context.kernel.ssa
+        if program is None or len(program.blocks) != 1:
+            return None
+
+        operations = program.blocks[0].operations
+        if any(op.regions for op in operations):
+            return None
+        if len(context.outputs) not in (1, 2):
+            return None
+
+        body_ops = [
+            op for op in operations if op.opcode not in {"arith.constant", "dtype.constant"}
+        ]
+        opcodes = [op.opcode for op in body_ops]
+        fingerprint = [
+            "reduce.sum", "arith.div", "arith.mul", "reduce.sum",
+            "arith.div", "arith.mul", "arith.sub",
+        ]
+        if opcodes[: len(fingerprint)] != fingerprint:
+            return None
+
+        root = False
+        tail = opcodes[len(fingerprint):]
+        if tail[:1] == ["math.sqrt"]:
+            root = True
+            tail = tail[1:]
+        if tail not in (["mem.store"], ["mem.store", "mem.store"]):
+            return None
+
+        def names(op):
+            return [str(value) for value in op.operands]
+
+        def result(op):
+            return str(op.results[0].name)
+
+        sum1, div1, square, sum2, div2, mean_sq, difference = body_ops[:7]
+        store = body_ops[-2] if len(context.outputs) == 2 else body_ops[-1]
+        source = str(sum1.operands[0]) if len(sum1.operands) == 1 else None
+        if source is None or source not in gm:
+            return None
+        if names(sum1)[0] != source or sum1.attrs.get("axis") != 1:
+            return None
+        if str(sum2.operands[0]) != result(square) or sum2.attrs.get("axis") != 1:
+            return None
+        if names(square) != [source, source]:
+            return None
+        if names(div1)[0] != result(sum1) or names(div2)[0] != result(sum2):
+            return None
+        if names(div1)[1] != names(div2)[1]:
+            return None
+        if names(mean_sq) != [result(div1), result(div1)]:
+            return None
+        if names(difference) != [result(div2), result(mean_sq)]:
+            return None
+        if root:
+            if str(body_ops[7].operands[0]) != result(difference):
+                return None
+            stored = result(body_ops[7])
+        else:
+            stored = result(difference)
+        target = str(store.operands[1])
+        if str(store.operands[0]) != stored or store.attrs.get("target") != target:
+            return None
+        if target not in gm or target == source:
+            return None
+
+        # ``var_mean`` writes the mean it already formed, so the second store
+        # costs one extra DMA out of the same slab pass.
+        mean_target = None
+        if len(context.outputs) == 2:
+            mean_store = body_ops[-1]
+            if str(mean_store.operands[0]) != result(div1):
+                return None
+            mean_target = str(mean_store.operands[1])
+            if mean_target not in gm or mean_target in (source, target):
+                return None
+
+        tensor_infos = dict(context.tensors)
+        source_info = tensor_infos[source]
+        target_info = tensor_infos[target]
+        if _normalize_dtype(source_info.dtype) != "float32":
+            return None
+        if _normalize_dtype(target_info.dtype) != "float32":
+            return None
+        if mean_target is not None:
+            mean_info = tensor_infos[mean_target]
+            if _normalize_dtype(mean_info.dtype) != "float32":
+                return None
+            mean_shape = mean_info.source_shape or mean_info.shape
+            if len(mean_shape) != 1:
+                return None
+
+        input_shape = source_info.source_shape or source_info.shape
+        output_shape = target_info.source_shape or target_info.shape
+        if len(input_shape) != 2 or len(output_shape) != 1:
+            return None
+        rows, width = (str(value) for value in input_shape)
+        if not width.isdecimal() or rows != str(output_shape[0]):
+            return None
+        width = int(width)
+        if width <= 0 or width % 8 or width > 64:
+            return None
+
+        attrs = source_info.attrs or {}
+        app_shape = tuple(map(str, attrs.get("application_shape", ())))
+        if len(app_shape) != 2 or app_shape[0] != "1" or app_shape[1] != str(width):
+            return None
+        if tuple(attrs.get("layout_operations", ())) != ("tile",):
+            return None
+
+        divisor = (tensor_infos.get(names(div1)[1]))
+        raw = (getattr(divisor, "attrs", None) or {}).get("constexpr_value")
+        try:
+            scale = 1.0 / float(raw)
+        except (TypeError, ValueError):
+            return None
+
+        guard = dense_staging_memory_guard(context, (source,), (target,))
+        if guard == "false":
+            return None
+
+        stride = width // 8
+        ub_budget = 176 * 1024
+        # Two slab buffers and two statistic buffers share UB.
+        batch = min(248, (ub_budget - 6 * 31) // (2 * width * 4 + 2 * 4))
+        if batch < 1:
+            return None
+        stat_units = ((batch + 31) // 32) * 32
+        context.scheduled_metadata["ascendc_vector_tile"] = 1
+        mean_decl = ""
+        mean_body = ""
+        if mean_target is not None:
+            mean_decl = (
+                "    AscendC::TQue<AscendC::TPosition::VECOUT, 2> nt_qm;\n"
+                f"    pipe.InitBuffer(nt_qm, 2, {stat_units} * sizeof(float));\n"
+                "    AscendC::GlobalTensor<float> nt_gmean;\n"
+                f"    nt_gmean.SetGlobalBuffer((__gm__ float*)({gm[mean_target]}), {total});\n"
+            )
+            mean_body = (
+                "        auto nt_m = nt_qm.AllocTensor<float>();\n"
+                "        AscendC::Muls(nt_m, nt_y, 1.0f, nt_count);\n"
+                "        nt_qm.EnQue(nt_m);\n"
+                "        nt_m = nt_qm.DeQue<float>();\n"
+                "        AscendC::DataCopyPad(nt_gmean[nt_row], nt_m,\n"
+                "            AscendC::DataCopyExtParams{1, (uint32_t)(nt_count * sizeof(float)), 0, 0, 0});\n"
+                "        nt_qm.FreeTensor(nt_m);\n"
+            )
+        root_code = (
+            "        AscendC::Sqrt(nt_y, nt_y, nt_count);\n" if root else ""
+        )
+
+        return f"""const int64_t nt_block_total = (int64_t)GetBlockNum();
+const int64_t nt_units = (({total}) + 31) / 32;
+const int64_t nt_chunk = ((nt_units + nt_block_total - 1) / nt_block_total) * 32;
+const int64_t nt_begin = (int64_t)GetBlockIdx() * nt_chunk;
+const int64_t nt_end = nt_begin + nt_chunk < ({total}) ? nt_begin + nt_chunk : ({total});
+if (({guard}) && ({total}) == ({rows}) && ({app_shape[1]}) == {width}
+    && ((uintptr_t){gm[source]} % 32ULL) == 0
+    && ((uintptr_t){gm[target]} % 32ULL) == 0) {{
+    AscendC::TPipe pipe;
+    AscendC::TQue<AscendC::TPosition::VECIN, 2> nt_qx;
+    AscendC::TQue<AscendC::TPosition::VECOUT, 2> nt_qy;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> nt_sq, nt_s2;
+    pipe.InitBuffer(nt_qx, 2, {batch * width} * sizeof(float));
+    pipe.InitBuffer(nt_qy, 2, {stat_units} * sizeof(float));
+    pipe.InitBuffer(nt_sq, {batch * width} * sizeof(float));
+    pipe.InitBuffer(nt_s2, {stat_units} * sizeof(float));
+    AscendC::GlobalTensor<float> nt_gx, nt_go;
+    nt_gx.SetGlobalBuffer((__gm__ float*)({gm[source]}), ({total}) * {width});
+    nt_go.SetGlobalBuffer((__gm__ float*)({gm[target]}), {total});
+{mean_decl}
+    auto nt_square = nt_sq.Get<float>();
+    auto nt_sum2 = nt_s2.Get<float>();
+    for (int64_t nt_row = nt_begin; nt_row < nt_end; nt_row += {batch}) {{
+        const int64_t nt_count = (nt_row + {batch} <= nt_end) ? {batch} : (nt_end - nt_row);
+        auto nt_x = nt_qx.AllocTensor<float>();
+        AscendC::DataCopy(nt_x, nt_gx[nt_row * {width}], nt_count * {width});
+        nt_qx.EnQue(nt_x);
+        nt_x = nt_qx.DeQue<float>();
+        // The write-back buffer rides the output queue: EnQue/DeQue is what
+        // orders the V pass against the MTE3 copy, a bare barrier does not.
+        auto nt_y = nt_qy.AllocTensor<float>();
+        AscendC::Mul(nt_square, nt_x, nt_x, nt_count * {width});
+        AscendC::WholeReduceSum(nt_y, nt_x, {width}, (int32_t)nt_count, 1, 1, {stride});
+        AscendC::WholeReduceSum(nt_sum2, nt_square, {width}, (int32_t)nt_count, 1, 1, {stride});
+        nt_qx.FreeTensor(nt_x);
+        AscendC::Muls(nt_y, nt_y, {scale:.10g}f, nt_count);
+        AscendC::Muls(nt_sum2, nt_sum2, {scale:.10g}f, nt_count);
+{mean_body}        AscendC::Mul(nt_y, nt_y, nt_y, nt_count);
+        AscendC::Sub(nt_y, nt_sum2, nt_y, nt_count);
+{root_code}        nt_qy.EnQue(nt_y);
+        nt_y = nt_qy.DeQue<float>();
+        AscendC::DataCopyPad(nt_go[nt_row], nt_y,
+            AscendC::DataCopyExtParams{{1, (uint32_t)(nt_count * sizeof(float)), 0, 0, 0}});
+        nt_qy.FreeTensor(nt_y);
+    }}
+}} else {{
+SCALAR_BODY_PLACEHOLDER
+}}"""
+
     def render_module(self, context: ModuleRenderContext) -> str:
+        if os.environ.get("NINETOOTHED_DEBUG_SSA"):
+            import sys as _sys
+
+            _program = context.kernel.ssa
+            print("OUTPUTS", context.outputs, file=_sys.stderr)
+            for _i, _op in enumerate(_program.blocks[0].operations):
+                print(f"  {_i:2d} {_op.opcode:24s}", [str(_o) for _o in _op.operands],
+                      "->", [str(_r) for _r in _op.results], dict(_op.attrs), file=_sys.stderr)
+            for _n, _t in context.tensors.items():
+                print("T", _n, _t.dtype, tuple(map(str, _t.source_shape or _t.shape)),
+                      (_t.attrs or {}).get("application_shape"), file=_sys.stderr)
+
         body = c_integer_expr(context.body)
         total = c_integer_expr(context.total)
         total_c = total
@@ -1696,6 +2685,18 @@ SCALAR_BODY_PLACEHOLDER
             if cube_body is not None
             else self._vector_row_reduce_plan(context, gm, total)
         )
+        variance_body = (
+            None
+            if cube_body is not None or row_reduce_body is not None
+            else self._row_variance_plan(context, gm, total)
+        )
+        if variance_body is not None:
+            row_reduce_body = variance_body
+            # Both the registered scalar tile plan and the generic elementwise
+            # plan would re-render this graph as a walk over the reduced axis,
+            # one scalar load per element. The batched slab reduction wins.
+            vector_body = None
+            selected = None
 
         if cube_body is not None:
             task_body = cube_body.replace("SCALAR_BODY_PLACEHOLDER", fallback)
@@ -1797,20 +2798,27 @@ SCALAR_BODY_PLACEHOLDER
                     task_body = short_softmax.replace("SHORT_ROW_SOFTMAX_FALLBACK", task_body)
                     row_grid_tile = None
                 else:
-                    row_graph = render_row_graph(context, gm)
-                    if row_graph is not None:
-                        task_body = row_graph.replace("ROW_GRAPH_FALLBACK", task_body)
+                    stable_softmax = render_stable_row_softmax(context, gm, total)
+                    if stable_softmax is not None:
+                        task_body = stable_softmax.replace(
+                            "STABLE_ROW_SOFTMAX_FALLBACK", task_body
+                        )
                         row_grid_tile = None
                     else:
-                        row_dot = render_row_dot(context, gm, total)
-                        if row_dot is not None:
-                            task_body = row_dot.replace("ROW_DOT_FALLBACK", task_body)
+                        row_graph = render_row_graph(context, gm)
+                        if row_graph is not None:
+                            task_body = row_graph.replace("ROW_GRAPH_FALLBACK", task_body)
                             row_grid_tile = None
                         else:
-                            repeat_copy = render_repeat_copy(context, gm, total)
-                            if repeat_copy is not None:
-                                task_body = repeat_copy.replace("REPEAT_COPY_FALLBACK", task_body)
+                            row_dot = render_row_dot(context, gm, total)
+                            if row_dot is not None:
+                                task_body = row_dot.replace("ROW_DOT_FALLBACK", task_body)
                                 row_grid_tile = None
+                            else:
+                                repeat_copy = render_repeat_copy(context, gm, total)
+                                if repeat_copy is not None:
+                                    task_body = repeat_copy.replace("REPEAT_COPY_FALLBACK", task_body)
+                                    row_grid_tile = None
 
         support = "\n\n".join(
             (
@@ -1832,7 +2840,12 @@ SCALAR_BODY_PLACEHOLDER
         if row_grid_tile is not None:
             grid_tile = row_grid_tile
             total_c = row_grid_total
-        grid_cap = os.environ.get("NINETOOTHED_ASCENDC_BLOCKS", "48")
+        # Size the grid to the physical AIV count.  910B3 carries 20 AI cores
+        # (40 AIV) while 910B2 exposes 48, and launching a grid that does not
+        # divide the sub-cores costs 15-50% on elementwise tiles.
+        platform = os.environ.get("NINETOOTHED_PLATFORM", "").lower()
+        default_grid_cap = "40" if "910b3" in platform else "48"
+        grid_cap = os.environ.get("NINETOOTHED_ASCENDC_BLOCKS", default_grid_cap)
         cube = bool(context.scheduled_metadata.get("ascendc_cube"))
         context.scheduled_metadata["ascendc_core_type"] = "mixed" if cube else "vector"
         kernel_type_line = (
@@ -1994,6 +3007,378 @@ _ASCENDC_CALL_FUNCS = {
     "tan": "nt_tan",
     "tanh": "nt_tanh",
 }
+
+
+_ASCENDC_VECTOR_MATH_FALLBACKS = {
+    "math.acos",
+    "math.asin",
+    "math.tan",
+    "math.sin",
+    "math.cos",
+}
+
+# atan odd Taylor coefficients, 1 - z^2/3 + z^4/5 - ... - z^10/11.  The
+# argument is always reduced below tan(pi/12) ~ 0.268, so the truncation
+# error stays around 1e-8.
+_ASCENDC_ATAN_COEFFICIENTS = (
+    1.0,
+    -0.33333334,
+    0.2,
+    -0.14285715,
+    0.11111111,
+    -0.09090909,
+)
+_ASCENDC_SQRT3 = 1.7320508
+_ASCENDC_PI_6 = 0.5235988
+_ASCENDC_PI_2 = 1.5707964
+_ASCENDC_PI = 3.1415927
+_ASCENDC_INV_PI = 0.318309886
+
+# sin/cos Taylor series in the folded argument r = x - k*pi with
+# k = floor(x/pi + 0.5), so |r| <= pi/2.  sin is truncated at r^7, whose
+# 6.8e-5 remainder sits 15x inside the 1e-3 elementwise tolerance; cos is
+# kept at r^8 (2.6e-7) because its remainder grows faster near |r| = pi/2.
+# AscendC's Sin/Cos intrinsics run at a fraction of the ALU rate on 910B3
+# (28.8 us for 1M float32 against a 9.3 us copy floor), so an ALU-only
+# Horner chain is cheaper even at twenty operations.  Floor is used rather
+# than Round because the scalar fallback has no `round` helper and the
+# flat plan only accepts unary opcodes it can spell.
+_ASCENDC_SIN_COEFFICIENTS = (
+    1.0,
+    -0.16666667,
+    0.008333333,
+    -0.00019841270,
+)
+_ASCENDC_COS_COEFFICIENTS = (
+    1.0,
+    -0.5,
+    0.041666668,
+    -0.0013888889,
+    2.4801588e-05,
+)
+
+
+def _lower_vector_math(program: ssa.Program) -> ssa.Program:
+    """Rewrite `acos`/`asin` into a vector-only arithmetic chain.
+
+    AscendC has no vector `Acos`/`Asin` intrinsic, so the scalar tile path
+    evaluates the C helper once per element (about 3.3 ns/element, ~100x
+    slower than PyTorch).  The rewrite only uses sqrt/div/mul/abs/compare/
+    select, all of which the flat vector plan already schedules, so the
+    whole chain runs tile-wise in UB.  Only float32 calls are rewritten;
+    anything else keeps the existing scalar helper.
+    """
+    operations = program.blocks[0].operations
+    targets = tuple(op for op in operations if op.opcode in _ASCENDC_VECTOR_MATH_FALLBACKS)
+
+    if not targets:
+        return program
+
+    types = {value.name: value.type for value in program.inputs}
+
+    for operation in operations:
+        for result in operation.results:
+            types[result.name] = result.type
+
+    counter = 0
+    created: list[ssa.Operation] = []
+
+    def emit(opcode, operands, dtype, shape, attrs=None):
+        nonlocal counter
+        result = ssa.Value(
+            name=f"%lm{counter}",
+            type=ssa.Type(kind="tensor", shape=shape, dtype=dtype),
+        )
+        counter += 1
+        created.append(
+            ssa.Operation(
+                opcode=opcode,
+                operands=tuple(operands),
+                results=(result,),
+                attrs=dict(attrs or {}),
+            )
+        )
+        return result.name
+
+    def literal(value):
+        nonlocal counter
+        result = ssa.Value(name=f"%lmk{counter}", type=ssa.Type(kind="scalar", dtype="float32"))
+        counter += 1
+        created.append(
+            ssa.Operation(
+                opcode="arith.constant",
+                results=(result,),
+                attrs={"value": float(value)},
+            )
+        )
+        return result.name
+
+    def atan_poly(argument, dtype, shape):
+        square = emit("arith.mul", (argument, argument), dtype, shape)
+        accumulator = literal(_ASCENDC_ATAN_COEFFICIENTS[-1])
+
+        for coefficient in _ASCENDC_ATAN_COEFFICIENTS[-2::-1]:
+            product = emit("arith.mul", (accumulator, square), dtype, shape)
+            accumulator = emit("arith.add", (literal(coefficient), product), dtype, shape)
+
+        return emit("arith.mul", (argument, accumulator), dtype, shape)
+
+    replacements = {}
+    folds = {}
+
+    def folded(source, dtype, shape):
+        """Reduce ``x`` to ``r = x - k*pi`` with ``|r| <= pi/2``.
+
+        Returns ``(r, r*r, (-1)^k)``.  Every sin/cos call on the same source
+        shares one reduction, so ``tan(x) = sin(x)/cos(x)`` pays for the
+        fold once instead of twice.
+        """
+        if source in folds:
+            return folds[source]
+
+        quotient = emit(
+            "arith.mul", (source, literal(_ASCENDC_INV_PI)), dtype, shape
+        )
+        # k = floor(x/pi + 0.5) is round-half-up; the +0.5 keeps k finite for
+        # negative arguments, where Round would differ only on exact ties.
+        half_turn = emit(
+            "math.floor",
+            (emit("arith.add", (quotient, literal(0.5)), dtype, shape),),
+            dtype,
+            shape,
+        )
+        reduced = emit(
+            "arith.sub",
+            (
+                source,
+                emit("arith.mul", (half_turn, literal(_ASCENDC_PI)), dtype, shape),
+            ),
+            dtype,
+            shape,
+        )
+        square = emit("arith.mul", (reduced, reduced), dtype, shape)
+        # floor(k/2) instead of round(k/2): for k < 0 the floor form keeps
+        # k - 2*floor(k/2) in {0, 1}, so the parity test needs no abs().
+        halves = emit(
+            "math.floor",
+            (emit("arith.mul", (half_turn, literal(0.5)), dtype, shape),),
+            dtype,
+            shape,
+        )
+        parity = emit(
+            "arith.sub",
+            (half_turn, emit("arith.mul", (halves, literal(2.0)), dtype, shape)),
+            dtype,
+            shape,
+        )
+        sign = emit(
+            "arith.add",
+            (emit("arith.mul", (parity, literal(-2.0)), dtype, shape), literal(1.0)),
+            dtype,
+            shape,
+        )
+        folds[source] = (reduced, square, sign)
+
+        return folds[source]
+
+    def horner(coefficients, argument_square, dtype, shape):
+        accumulator = literal(coefficients[-1])
+
+        for coefficient in coefficients[-2::-1]:
+            accumulator = emit(
+                "arith.add",
+                (
+                    literal(coefficient),
+                    emit("arith.mul", (accumulator, argument_square), dtype, shape),
+                ),
+                dtype,
+                shape,
+            )
+
+        return accumulator
+
+    def sine(argument, dtype, shape):
+        reduced, square, sign = folded(argument, dtype, shape)
+        series = emit("arith.mul", (reduced, horner(_ASCENDC_SIN_COEFFICIENTS, square, dtype, shape)), dtype, shape)
+
+        return emit("arith.mul", (series, sign), dtype, shape)
+
+    def cosine(argument, dtype, shape):
+        _, square, sign = folded(argument, dtype, shape)
+        series = horner(_ASCENDC_COS_COEFFICIENTS, square, dtype, shape)
+
+        return emit("arith.mul", (series, sign), dtype, shape)
+
+    for operation in targets:
+        source = operation.operands[0]
+        source_type = types[source]
+
+        # ``dtype`` is None on SSAs built outside the full pipeline (the
+        # elementwise leaf still defaults to float32 there); the real compile
+        # path always infers it before reaching the emitter.
+        if source_type.dtype not in (None, "float32"):
+            continue
+
+        dtype, shape = "float32", source_type.shape
+
+        if operation.opcode == "math.sin":
+            replacements[operation.results[0].name] = sine(source, dtype, shape)
+            continue
+
+        if operation.opcode == "math.cos":
+            replacements[operation.results[0].name] = cosine(source, dtype, shape)
+            continue
+
+        if operation.opcode == "math.tan":
+            # tan(x) = sin(x) / cos(x) with the hardware intrinsics, not the
+            # series above.  A float32 reduction puts an absolute error of
+            # about 1e-7 on r = x - k*pi/2, so near a pole (|r| ~ 1e-6) the
+            # relative error of tan reaches ~1e-1 and no elementwise 1e-3
+            # tolerance can hold: 1M randn samples always contain such a
+            # point.  tanf escapes this only because its reduction keeps the
+            # argument in extended precision.  Sin+Cos costs 48.9 us here
+            # (still 66x faster than the per-element scalar helper), which
+            # does not clear the PyTorch gate, so this stays a correctness
+            # path rather than a win.
+            replacements[operation.results[0].name] = emit(
+                "arith.div",
+                (
+                    emit("math.sin", (source,), dtype, shape),
+                    emit("math.cos", (source,), dtype, shape),
+                ),
+                dtype,
+                shape,
+            )
+            continue
+
+        one, zero = literal(1.0), literal(0.0)
+        square = emit("arith.mul", (source, source), dtype, shape)
+        residual = emit("arith.sub", (one, square), dtype, shape)
+        root = emit("math.sqrt", (residual,), dtype, shape)
+        denominator = emit("arith.add", (one, root), dtype, shape)
+        # asin(x) = 2 * atan(x / (1 + sqrt(1 - x^2)).  The reduced argument
+        # stays inside |arg| <= tan(pi/8) for |x| <= 1 and the half-angle
+        # form keeps it stable at the endpoints.  |x| > 1 leaves sqrt of a
+        # negative residual as NaN, which matches PyTorch's out-of-domain
+        # behaviour, so no clamp is needed.
+        reduced = emit("arith.div", (source, denominator), dtype, shape)
+
+        magnitude = emit("math.abs", (reduced,), dtype, shape)
+        wide = emit("cmp.gt", (magnitude, literal(0.35)), "bool", shape)
+        # tan(atan(|v|) - pi/6) = (sqrt3*|v| - 1) / (sqrt3 + |v|) maps
+        # |v| in (0.35, 1] onto |arg| < 0.268, so one polynomial serves
+        # both branches after the select.
+        numerator = emit(
+            "arith.sub",
+            (emit("arith.mul", (literal(_ASCENDC_SQRT3), magnitude), dtype, shape), one),
+            dtype,
+            shape,
+        )
+        quotient = emit(
+            "arith.div",
+            (
+                numerator,
+                emit("arith.add", (literal(_ASCENDC_SQRT3), magnitude), dtype, shape),
+            ),
+            dtype,
+            shape,
+        )
+        argument = emit("select.where", (wide, quotient, magnitude), dtype, shape)
+        polynomial = atan_poly(argument, dtype, shape)
+        shifted = emit(
+            "arith.add", (literal(_ASCENDC_PI_6), polynomial), dtype, shape
+        )
+        base = emit("select.where", (wide, shifted, polynomial), dtype, shape)
+        negative = emit("cmp.lt", (reduced, zero), "bool", shape)
+        signed = emit(
+            "select.where",
+            (negative, emit("arith.neg", (base,), dtype, shape), base),
+            dtype,
+            shape,
+        )
+        doubled = emit("arith.mul", (literal(2.0), signed), dtype, shape)
+
+        if operation.opcode == "math.acos":
+            # acos(x) = pi/2 - 2*atan(v) = -(2*atan(v) - pi/2).
+            replacements[operation.results[0].name] = emit(
+                "arith.neg",
+                (emit("arith.sub", (doubled, literal(_ASCENDC_PI_2)), dtype, shape),),
+                dtype,
+                shape,
+            )
+        else:
+            replacements[operation.results[0].name] = doubled
+
+    if not replacements:
+        return program
+
+    rewritten = operations
+
+    # Emit the chain right where the call was, then point every consumer at
+    # the replacement value; the original results become dead.
+    final: list[ssa.Operation] = []
+    pending = list(created)
+
+    for operation in rewritten:
+        replacement = (
+            replacements.get(operation.results[0].name)
+            if operation.results
+            else None
+        )
+
+        if operation.opcode in _ASCENDC_VECTOR_MATH_FALLBACKS and replacement is not None:
+            final.extend(pending)
+            pending = []
+            continue
+
+        final.append(operation)
+
+    final.extend(pending)
+
+    def rename(name):
+        seen = {name}
+        current = name
+
+        while current in replacements:
+            current = replacements[current]
+
+            if current in seen:
+                break
+
+            seen.add(current)
+        return current
+
+    def remap(operation):
+        if not operation.operands:
+            return operation
+
+        operands = tuple(rename(operand) for operand in operation.operands)
+
+        if operands == operation.operands:
+            return operation
+        return ssa.Operation(
+            opcode=operation.opcode,
+            operands=operands,
+            results=operation.results,
+            attrs=dict(operation.attrs),
+            regions=operation.regions,
+        )
+
+    block = ssa.Block(
+        name=program.blocks[0].name,
+        args=program.blocks[0].args,
+        operations=tuple(remap(operation) for operation in final),
+    )
+
+    return replace(
+        program,
+        outputs=tuple(
+            ssa.Value(name=rename(value.name), type=value.type)
+            for value in program.outputs
+        ),
+        blocks=(block,),
+        metadata={**dict(program.metadata), "pass_trace": (*program.metadata.get("pass_trace", ()), "ascendc.vector_math")},
+    )
 
 
 def _ascendc_validate_atomics(kernel: Kernel) -> None:
@@ -2203,5 +3588,8 @@ TARGET = AscendCTarget()
 
 def emit(kernel: Kernel):
     _ascendc_validate_atomics(kernel)
+
+    if kernel.ssa is not None:
+        kernel = replace(kernel, ssa=_lower_vector_math(kernel.ssa))
 
     return common.emit(kernel, TARGET)

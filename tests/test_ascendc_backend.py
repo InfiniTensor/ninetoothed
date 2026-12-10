@@ -130,6 +130,35 @@ def _small_addmm_relu(bias, left, right, out):
     out = ntl.maximum(bias + acc, 0.0).to(ntl.float16)  # noqa: F841
 
 
+def _small_addbmm_arrangement(bias, left, right, out):
+    destination = out.tile((64, 64))
+    left = left.permute((1, 0, 2)).flatten(start_dim=1).tile((64, -1))
+    right = right.flatten(end_dim=2).tile((-1, 64))
+    left = left.tile((1, -1)).expand((-1, destination.shape[1]))
+    right = right.tile((-1, 1)).expand((destination.shape[0], -1))
+    left.dtype = left.dtype.squeeze(0)
+    right.dtype = right.dtype.squeeze(1)
+    return bias.tile((64, 64)), left, right, destination
+
+
+def _small_addbmm(bias, left, right, out):
+    acc = ntl.zeros(out.shape, dtype=ntl.float32)
+    for i in range(left.shape[0]):
+        acc += ntl.dot(left[i], right[i])
+    out = bias + acc  # noqa: F841
+
+
+def test_ascendc_small_batched_matmul_accepts_implicit_fp16_store():
+    shapes = ((32, 32), (4, 32, 32), (4, 32, 32), (32, 32))
+    tensors = tuple(nt.Tensor(shape=shape, dtype=nt.float16) for shape in shapes)
+    source = lower(
+        _small_addbmm_arrangement, _small_addbmm, tensors, backend="ascendc"
+    ).primary_source
+    assert "constexpr int M = 32, N = 32, K = 128;" in source
+    assert "AscendC::WholeReduceSum" in source
+    assert "AscendC::Cast(output, sum, AscendC::RoundMode::CAST_RINT, nt_elements);" in source
+
+
 def test_ascendc_small_matmul_uses_full_dense_tiles():
     shapes = ((16, 64), (16, 32), (32, 64), (16, 64))
     tensors = tuple(nt.Tensor(shape=shape, dtype=nt.float16) for shape in shapes)
@@ -460,8 +489,10 @@ def test_ascendc_flat_elementwise_vector_lowering():
         backend="ascendc",
         kernel_name="ascendc_vector_mask_and",
     ).primary_source
+    # CANN bitwise And only counts 16-bit lanes, so the mask is reinterpreted
+    # as uint16 and the loop covers nt_n/16 lanes (= nt_n/8 bytes).
     assert "AscendC::And(" in source
-    assert "nt_n / 8" in source
+    assert "nt_n / 16" in source
 
     # Reductions keep the scalar/tiled route; only flat elementwise graphs vectorize.
     source = lower(
