@@ -3195,9 +3195,63 @@ SCALAR_BODY_PLACEHOLDER
         # scaled variants come out 5e-2 wrong while the plain one was exact.
         scale = None
 
+        # Two channels can carry a compile-time scalar: the specialization table
+        # on the kernel, which is bound at run time, and the constexpr
+        # placeholder in the graph, which for softmax_scale is just 0.  Only
+        # the table can answer for the scaled variants.
+        scale = None
+        metadata = getattr(context.kernel, "metadata", None) or {}
+        specializations = (
+            metadata.get("specialization_values") or {}
+            if hasattr(metadata, "get")
+            else {}
+        )
+
+        for value in specializations.values():
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                continue
+
+            if 0.0 < number < 1.0:
+                scale = number
+
+                break
+
+        # Failing that, the temperature is folded into the graph: the kernels
+        # pre-scale q by softmax_scale * log2(e), and 0.125*log2e and
+        # 1.0*log2e are different literals, so the constant itself gives the
+        # answer.  Anything in (0, 1) is a temperature; log2(e) is above it.
+        def deep_all(ops):
+            found = []
+
+            for op in ops:
+                found.append(op)
+
+                for region in op.regions:
+                    found.extend(deep_all(region.operations))
+
+            return found
+
+        if scale is None:
+            for operation in deep_all(list(operations)):
+                if operation.opcode not in {"arith.constant", "dtype.constant"}:
+                    continue
+                if not operation.results:
+                    continue
+                try:
+                    number = float(operation.attrs.get("value"))
+                except (TypeError, ValueError):
+                    continue
+
+                if 0.0 < number < 1.0:
+                    scale = number
+
+                    break
+
         # softmax_scale is a constexpr tensor, not a kernel variable, so it is
         # only reachable by walking every tensor rather than the argument list.
-        for name, info in infos.items():
+        for name, info in infos.items() if scale is None else ():
             if info is None:
                 continue
 
@@ -3810,11 +3864,12 @@ SCALAR_BODY_PLACEHOLDER
         # per scalar.
         # The fused kernel reproduces flash_attention exactly (6.10e-05) at
         # 109 us against 74867 us.  It stays out of the dispatch because the
-        # temperature of the scaled variants is a constexpr placeholder: the
-        # graph says 0, and the real value is only bound in the request's
-        # specialization table at runtime, which code generation cannot read.
-        # Rather than guess, the generic path keeps this family until that
-        # value is plumbed into the render context.
+        # temperature of the scaled variants is not visible to code generation
+        # through any channel tried here: the graph's constexpr is a 0
+        # placeholder, the specialization table is empty at render time, and the
+        # literal is not folded in.  Guessing puts them 4.7e-2 out, and the
+        # fingerprint cannot tell the variants apart by shape alone, so the
+        # generic path keeps the whole family until that value is plumbed in.
         attention_body = None
 
         if attention_body is not None:
