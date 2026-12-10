@@ -3203,8 +3203,16 @@ SCALAR_BODY_PLACEHOLDER
 
             value = (info.attrs or {}).get("constexpr_value")
 
-            if isinstance(value, (int, float)) and 0.0 < float(value) < 1.0:
-                scale = float(value)
+            # The attribute is text, not a number: layout.py stores it through
+            # _text(), so an isinstance check against int/float skips every
+            # constexpr and the lookup always falls through to the default.
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                continue
+
+            if 0.0 < number < 1.0:
+                scale = number
 
                 break
 
@@ -3800,12 +3808,13 @@ SCALAR_BODY_PLACEHOLDER
         # Attention is neither a matmul nor a flat elementwise map, so it has to
         # be claimed before the tile plans flatten it back into one instruction
         # per scalar.
-        # The fused kernel reproduces flash_attention at 6.10e-05 in 109 us
-        # against 74867 us (684x).  It stays out of the dispatch because the
-        # scaled variants carry their temperature in a constexpr tensor whose
-        # value is not exposed here - constexpr_value comes back empty - and
-        # guessing it puts them 4.5e-2 out.  One signature cannot serve a
-        # family whose members disagree on the one number that matters.
+        # The fused kernel reproduces flash_attention exactly (6.10e-05) at
+        # 109 us against 74867 us.  It stays out of the dispatch because the
+        # temperature of the scaled variants is a constexpr placeholder: the
+        # graph says 0, and the real value is only bound in the request's
+        # specialization table at runtime, which code generation cannot read.
+        # Rather than guess, the generic path keeps this family until that
+        # value is plumbed into the render context.
         attention_body = None
 
         if attention_body is not None:
