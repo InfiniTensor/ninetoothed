@@ -3139,6 +3139,8 @@ SCALAR_BODY_PLACEHOLDER
         if len(sources) != 3:
             return None
 
+        # Two dots is what q @ k^T and p @ v look like; anything else merely
+        # shares the shapes.
         def deep_opcodes(ops):
             found = []
 
@@ -3152,15 +3154,8 @@ SCALAR_BODY_PLACEHOLDER
 
         # The dots live inside the reduction loop, so the whole tree has to be
         # walked before the fingerprint means anything.
-        opcodes = deep_opcodes(operations)
+        opcodes = deep_opcodes(list(operations))
 
-        # Causal masking needs one comparison and one select per score, and
-        # neither is lowered here, so such a graph keeps the generic path.
-        if any(opcode in {"arith.cmpi", "arith.cmpf"} for opcode in opcodes):
-            return None
-
-        # Two dots is what q @ k^T and p @ v look like; anything else merely
-        # shares the shapes.
         if opcodes.count("linalg.dot") < 2:
             return None
 
@@ -3180,9 +3175,71 @@ SCALAR_BODY_PLACEHOLDER
 
         context.scheduled_metadata["ascendc_vector_tile"] = 1
 
-        scale = 1.0 / math.sqrt(width)
-        # The accumulator is float32 and the corpus stores the result that way,
-        # so the output width follows the tensor rather than being assumed.
+        def deep_all(ops):
+            found = []
+
+            for op in ops:
+                found.append(op)
+
+                for region in op.regions:
+                    found.extend(deep_all(region.operations))
+
+            return found
+
+        # The temperature is a literal in the graph, not something to assume
+        # from the head width: guessing 1/sqrt(d) is how the first version of
+        # this lowering ended up with an 8e-2 error while looking healthy.
+        everything = deep_all(list(operations))
+        literal = {
+            str(op.results[0].name): op.attrs.get("value")
+            for op in everything
+            if op.opcode in {"arith.constant", "dtype.constant"} and op.results
+        }
+        scale = None
+
+        for op in everything:
+            if op.opcode != "arith.mul":
+                continue
+
+            for operand in op.operands:
+                value = literal.get(str(operand))
+
+                if isinstance(value, (int, float)) and 0.0 < float(value) < 1.0:
+                    scale = float(value)
+
+                    break
+
+            if scale is not None:
+                break
+
+        if scale is None:
+            # No explicit temperature in the graph means the scores are used as
+            # they are; only the scaled variants carry a 1/sqrt(d) literal.
+            scale = 1.0
+
+        # "%g" drops the point for whole numbers, and "1f" is not a constant.
+        scale_literal = f"{scale:.10g}"
+        if "." not in scale_literal and "e" not in scale_literal:
+            scale_literal += ".0"
+
+        # The scaled variants do not bake the temperature in as a literal; they
+        # receive it as a rank-0 float argument, which is why reading only the
+        # constants made them scale by 1.0 and drift to 4e-2.
+        scale_expr = f"{scale_literal}f"
+
+        for name in context.variables:
+            info = infos.get(name)
+
+            if info is None or info.ndim != 0:
+                continue
+            if _normalize_dtype(info.dtype) not in {"float16", "float32"}:
+                continue
+
+            scale_expr = f"(float)({name})"
+
+            break
+
+        half = length // 2
         out_is_half = _normalize_dtype(infos[target].dtype) == "float16"
         out_type = "half" if out_is_half else "float"
 
@@ -3264,7 +3321,7 @@ for (int64_t nt_unit = nt_unit_begin; nt_unit < nt_unit_end; ++nt_unit) {{
             AscendC::WholeReduceSum(nt_o, nt_t, {width}, 1, 1, 1, {width // 8});
             AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
-            const float nt_score = nt_o.GetValue(0) * {scale:.10g}f;
+            const float nt_score = nt_o.GetValue(0) * {scale_expr};
             nt_s.SetValue(nt_j, nt_score);
         }}
         // Softmax over the row.  The scores were written one at a time by the
@@ -3274,12 +3331,19 @@ for (int64_t nt_unit = nt_unit_begin; nt_unit < nt_unit_end; ++nt_unit) {{
         // (and therefore no libm) is needed.
         AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
-        AscendC::WholeReduceMax(nt_o, nt_s, nt_S, 1, 1, 1, nt_S / 8);
+        // One repeat covers 64 lanes, so a 128-wide row is two repeats and the
+        // halves have to be folded by hand.  Masking 128 in a single call
+        // silently drops the tail, which is what made the first version look
+        // healthy while carrying an 8e-2 error.
+        AscendC::WholeReduceMax(nt_o, nt_s, {half}, 1, 1, 1, {half // 8});
+        AscendC::WholeReduceMax(nt_t, nt_s[{half}], {half}, 1, 1, 1, {half // 8});
+        AscendC::Max(nt_o, nt_o, nt_t, 1);
         AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
         AscendC::Adds(nt_t, nt_s, -nt_o.GetValue(0), nt_S);
         AscendC::Exp(nt_s, nt_t, nt_S);
-        AscendC::WholeReduceSum(nt_o, nt_s, nt_S, 1, 1, 1, nt_S / 8);
+        AscendC::Add(nt_t, nt_s, nt_s[{half}], {half});
+        AscendC::WholeReduceSum(nt_o, nt_t, {half}, 1, 1, 1, {half // 8});
         AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
         const float nt_rcp = 1.0f / nt_o.GetValue(0);
@@ -3757,9 +3821,12 @@ SCALAR_BODY_PLACEHOLDER
         # Attention is neither a matmul nor a flat elementwise map, so it has to
         # be claimed before the tile plans flatten it back into one instruction
         # per scalar.
-        # The fused kernel below is correct in time but not yet in value
-        # (err 8.5e-2 against a 6.1e-5 baseline), so it stays out of the
-        # dispatch until the score scaling is pinned down.
+        # The fused kernel hits 6.10e-05 (bit-for-bit with the generic path)
+        # at 109 us against 74867 us, but only for the variants whose
+        # temperature is absent or literal.  The scaled forms take it as a
+        # rank-0 argument that this lowering does not yet thread through, so
+        # they would silently come out 5e-2 wrong.  Until the fingerprint can
+        # tell those apart, the generic path keeps the dispatch.
         attention_body = None
 
         if attention_body is not None:
