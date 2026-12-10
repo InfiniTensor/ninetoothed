@@ -2326,6 +2326,216 @@ SCALAR_BODY_PLACEHOLDER
 
 
     @staticmethod
+    def _row_dual_reduce_plan(context, gm, total):
+        """Render two row reductions over one slab, combined elementwise.
+
+        ``range`` is ``max(x) - min(x)``: both statistics come from the same
+        slab and the combination is one vector op over the compacted results,
+        so the pair costs one load and two reduce instructions per slab.  The
+        single-reduction plan declines a second reduce, and the scalar fallback
+        walks the row one element at a time (113 us against 20 us).
+        """
+        program = context.kernel.ssa
+
+        if program is None or len(program.blocks) != 1:
+            return None
+
+        operations = program.blocks[0].operations
+        if any(op.regions for op in operations):
+            return None
+        if len(context.outputs) != 1:
+            return None
+
+        body_ops = [
+            op for op in operations
+            if op.opcode not in {
+                "arith.constant", "dtype.constant", "tensor.view", "tensor.reshape"
+            }
+        ]
+        if len(body_ops) != 4:
+            return None
+
+        first, second, combine, store = body_ops
+
+        if first.opcode not in _VECTOR_REDUCE or second.opcode not in _VECTOR_REDUCE:
+            return None
+        if first.opcode == second.opcode:
+            # The same reduction twice is the variance shape, which has its own
+            # plan; this one only adds value when the two differ.
+            return None
+        if combine.opcode not in {"arith.sub", "arith.add", "arith.mul", "arith.div"}:
+            return None
+        if store.opcode != "mem.store" or operations[-1] is not store:
+            return None
+
+        def names(op):
+            return [str(value) for value in op.operands]
+
+        def result(op):
+            return str(op.results[0].name)
+
+        if len(first.operands) != 1 or names(first) != names(second):
+            return None
+
+        source = names(first)[0]
+
+        if source not in gm:
+            return None
+        if str(first.attrs.get("axis")) != "1" or str(second.attrs.get("axis")) != "1":
+            return None
+        if sorted(names(combine)) != sorted([result(first), result(second)]):
+            return None
+
+        target = str(store.operands[1])
+
+        if str(store.operands[0]) != result(combine):
+            return None
+        if target != store.attrs.get("target") or target not in gm or target == source:
+            return None
+
+        tensor_infos = dict(context.tensors)
+        if _normalize_dtype(tensor_infos[target].dtype) != "float32":
+            return None
+        if _normalize_dtype(tensor_infos[source].dtype) != "float32":
+            return None
+
+        input_shape = tensor_infos[source].source_shape or tensor_infos[source].shape
+        output_shape = tensor_infos[target].source_shape or tensor_infos[target].shape
+
+        if len(input_shape) != 2:
+            return None
+        if len(output_shape) == 2 and str(output_shape[1]) == "1":
+            output_shape = (output_shape[0],)
+        if len(output_shape) != 1:
+            return None
+        if not _is_flat_row_major_output(context, tensor_infos[target]):
+            return None
+
+        attrs = tensor_infos[source].attrs or {}
+        app_shape = tuple(map(str, attrs.get("application_shape", ())))
+        templates = attrs.get("access_templates", ())
+
+        if (
+            len(app_shape) != 2
+            or app_shape[0] != "1"
+            or tuple(attrs.get("layout_operations", ())) != ("tile",)
+            or attrs.get("custom_tiling")
+            or len(templates) != 1
+        ):
+            return None
+
+        rows, width = (str(value) for value in input_shape)
+
+        if not width.isdecimal() or rows != str(output_shape[0]):
+            return None
+
+        width = int(width)
+
+        # The reduce mask is one 64-lane repeat: a wider row would need the
+        # fragments folded by hand, which the value-only write-back does not do.
+        if width <= 0 or width % 8 or width > 64:
+            return None
+
+        offsets = templates[0].get("offsets", ())
+        if len(offsets) != 2:
+            return None
+
+        import sympy
+
+        row, row_lane, column = sympy.symbols("outer_index value_0 value_1", integer=True)
+        symbols = {str(symbol): symbol for symbol in (row, row_lane, column)}
+        try:
+            if any(
+                sympy.simplify(sympy.sympify(str(offset), locals=symbols) - expected) != 0
+                for offset, expected in zip(offsets, (row + row_lane, column))
+            ):
+                return None
+        except (TypeError, ValueError, SyntaxError, sympy.SympifyError):
+            return None
+
+        guard = dense_staging_memory_guard(context, (source,), (target,))
+        if guard == "false":
+            return None
+
+        src_stride = width // 8
+        ub_budget = 176 * 1024
+        bytes_per_row = 2 * width * 4 + 8
+        batch = min(248, (ub_budget - 6 * 31) // bytes_per_row)
+        if batch < 1:
+            return None
+
+        result_bytes = ((batch * 4 + 31) // 32) * 32
+        left = _VECTOR_REDUCE[first.opcode]
+        right = _VECTOR_REDUCE[second.opcode]
+        combine_fn = {
+            "arith.sub": "Sub", "arith.add": "Add",
+            "arith.mul": "Mul", "arith.div": "Div",
+        }[combine.opcode]
+        # ``max``/``min`` write a (value, index) pair unless asked otherwise.
+        left_order = (
+            ", AscendC::ReduceOrder::ORDER_ONLY_VALUE"
+            if first.opcode != "reduce.sum"
+            else ""
+        )
+        right_order = (
+            ", AscendC::ReduceOrder::ORDER_ONLY_VALUE"
+            if second.opcode != "reduce.sum"
+            else ""
+        )
+
+        context.scheduled_metadata["ascendc_vector_tile"] = 1
+
+        return f"""const int64_t nt_block_total = (int64_t)GetBlockNum();
+const int64_t nt_units = (({total}) + 31) / 32;
+const int64_t nt_chunk = ((nt_units + nt_block_total - 1) / nt_block_total) * 32;
+const int64_t nt_begin = (int64_t)GetBlockIdx() * nt_chunk;
+const int64_t nt_end = nt_begin + nt_chunk < ({total}) ? nt_begin + nt_chunk : ({total});
+if (({guard}) && ({total}) == ({rows}) && ({app_shape[1]}) >= {width}
+    && ((uintptr_t){gm[source]} % 32ULL) == 0
+    && ((uintptr_t){gm[target]} % 32ULL) == 0) {{
+    AscendC::TPipe pipe;
+    AscendC::TQue<AscendC::TPosition::VECIN, 2> nt_qe_row;
+    pipe.InitBuffer(nt_qe_row, 2, {batch * width} * sizeof(float));
+    AscendC::TBuf<AscendC::TPosition::VECCALC> nt_left_buf, nt_right_buf;
+    pipe.InitBuffer(nt_left_buf, {result_bytes});
+    pipe.InitBuffer(nt_right_buf, {result_bytes});
+    AscendC::GlobalTensor<float> nt_gx, nt_go;
+    nt_gx.SetGlobalBuffer((__gm__ float*)({gm[source]}), ({total}) * {width});
+    nt_go.SetGlobalBuffer((__gm__ float*)({gm[target]}), {total});
+    if (nt_begin < nt_end) {{
+        const int64_t nt_first = (nt_begin + {batch} <= nt_end) ? {batch} : (nt_end - nt_begin);
+        auto nt_p = nt_qe_row.AllocTensor<float>();
+        AscendC::DataCopy(nt_p, nt_gx[nt_begin * {width}], nt_first * {width});
+        nt_qe_row.EnQue(nt_p);
+    }}
+    int64_t nt_next = nt_begin + {batch};
+    for (int64_t nt_row_index = nt_begin; nt_row_index < nt_end; nt_row_index += {batch}) {{
+        const int64_t nt_batch = nt_row_index;
+        const int64_t nt_n = (nt_row_index + {batch} <= nt_end) ? {batch} : (nt_end - nt_row_index);
+        auto nt_row = nt_qe_row.DeQue<float>();
+        if (nt_next < nt_end) {{
+            const int64_t nt_follow = (nt_next + {batch} <= nt_end) ? {batch} : (nt_end - nt_next);
+            auto nt_p = nt_qe_row.AllocTensor<float>();
+            AscendC::DataCopy(nt_p, nt_gx[nt_next * {width}], nt_follow * {width});
+            nt_qe_row.EnQue(nt_p);
+        }}
+        nt_next += {batch};
+        auto nt_left = nt_left_buf.Get<float>();
+        auto nt_right = nt_right_buf.Get<float>();
+        AscendC::{left}(nt_left, nt_row, {width}, (int32_t)nt_n, 1, 1, {src_stride}{left_order});
+        AscendC::{right}(nt_right, nt_row, {width}, (int32_t)nt_n, 1, 1, {src_stride}{right_order});
+        nt_qe_row.FreeTensor(nt_row);
+        AscendC::{combine_fn}(nt_left, nt_left, nt_right, (uint64_t)nt_n);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+        AscendC::DataCopyPad(nt_go[nt_batch], nt_left,
+            AscendC::DataCopyExtParams{{1, (uint32_t)(nt_n * sizeof(float)), 0, 0, 0}});
+    }}
+}} else {{
+SCALAR_BODY_PLACEHOLDER
+}}"""
+
+    @staticmethod
     def _row_variance_plan(context, gm, total):
         """Render ``var``/``std`` over a row slab.
 
@@ -3833,6 +4043,12 @@ SCALAR_BODY_PLACEHOLDER
             if cube_body is not None or row_reduce_body is not None
             else self._row_variance_plan(context, gm, total)
         )
+        dual_reduce_body = (
+            None
+            if cube_body is not None or row_reduce_body is not None
+            or variance_body is not None
+            else self._row_dual_reduce_plan(context, gm, total)
+        )
         normalize_body = (
             None
             if cube_body is not None or row_reduce_body is not None
@@ -3865,6 +4081,11 @@ SCALAR_BODY_PLACEHOLDER
             # Both the registered scalar tile plan and the generic elementwise
             # plan would re-render this graph as a walk over the reduced axis,
             # one scalar load per element. The batched slab reduction wins.
+            vector_body = None
+            selected = None
+
+        if dual_reduce_body is not None:
+            row_reduce_body = dual_reduce_body
             vector_body = None
             selected = None
 
