@@ -3062,6 +3062,226 @@ if (({guard}) && ({total}) % {width} == 0 && nt_rows == ({rows}) && ({app_shape[
 SCALAR_BODY_PLACEHOLDER
 }}"""
 
+    @staticmethod
+    def _column_broadcast_norm_plan(context, gm, total):
+        """Lower inference ``batch_norm``: no reduction, only column broadcast.
+
+        ``(x - mean) * rsqrt(var + eps) * w + b`` with four per-column vectors.
+        The vectors are loaded once and reused for every row through
+        ``src1RepStride = 0``, so one level-0 instruction covers a whole slab of
+        rows instead of one element per iteration.
+        """
+        program = context.kernel.ssa
+        if program is None or len(program.blocks) != 1:
+            return None
+
+        operations = program.blocks[0].operations
+        if any(op.regions for op in operations):
+            return None
+        if len(context.outputs) != 1:
+            return None
+
+        body_ops = [
+            op for op in operations
+            if op.opcode not in {"arith.constant", "dtype.constant", "tensor.view", "tensor.reshape"}
+        ]
+        opcodes = [op.opcode for op in body_ops]
+        if opcodes != [
+            "arith.sub", "arith.add", "math.rsqrt", "arith.mul",
+            "arith.mul", "arith.add", "mem.store",
+        ]:
+            return None
+
+        def names(op):
+            return [str(value) for value in op.operands]
+
+        def result(op):
+            return str(op.results[0].name)
+
+        (difference, shifted, root, product, scaled, biased, store) = body_ops
+
+        if len(difference.operands) != 2:
+            return None
+        source = str(difference.operands[0])
+        mean = str(difference.operands[1])
+        if source not in gm or mean not in gm or source == mean:
+            return None
+
+        # `variance + eps`: the bias literal is the operand that is not a GM
+        # tensor, the other one is the running variance.
+        variance = None
+        epsilon_name = None
+        for operand in names(shifted):
+            if operand in gm:
+                variance = operand
+            else:
+                epsilon_name = operand
+        if variance is None or epsilon_name is None:
+            return None
+        if variance in (source, mean):
+            return None
+        if str(root.operands[0]) != result(shifted):
+            return None
+        if sorted(names(product)) != sorted([result(difference), result(root)]):
+            return None
+
+        scaled_names = names(scaled)
+        weight = [
+            n for n in scaled_names
+            if n in gm and n not in (source, mean, variance)
+        ]
+        if len(weight) != 1 or result(product) not in scaled_names:
+            return None
+        weight = weight[0]
+
+        biased_names = names(biased)
+        bias = [
+            n for n in biased_names
+            if n in gm and n not in (source, mean, variance, weight)
+        ]
+        if len(bias) != 1 or result(scaled) not in biased_names:
+            return None
+        bias = bias[0]
+
+        target = str(store.operands[1])
+        if str(store.operands[0]) != result(biased):
+            return None
+        if store.attrs.get("target") != target or target not in gm:
+            return None
+        if target in (source, mean, variance, weight, bias):
+            return None
+
+        literal = {
+            str(op.results[0].name): op.attrs.get("value")
+            for op in operations
+            if op.opcode in {"arith.constant", "dtype.constant"} and op.results
+        }
+        try:
+            epsilon = float(literal[epsilon_name])
+        except (KeyError, TypeError, ValueError):
+            return None
+
+        tensor_infos = dict(context.tensors)
+        for name in (source, target, mean, variance, weight, bias):
+            if _normalize_dtype(tensor_infos[name].dtype) != "float32":
+                return None
+
+        source_info = tensor_infos[source]
+        target_info = tensor_infos[target]
+        input_shape = source_info.source_shape or source_info.shape
+        if len(input_shape) != 2:
+            return None
+        width = str(input_shape[1])
+        if not width.isdecimal():
+            return None
+        width = int(width)
+        # One repeat covers 8 blocks (64 lanes), so the column count must be
+        # exactly one repeat for the strided reuse below to line up.
+        if width != 64:
+            return None
+        for name in (mean, variance, weight, bias):
+            info = tensor_infos[name]
+            shape = info.source_shape or info.shape
+            if len(shape) != 1 or str(shape[0]) != str(width):
+                return None
+            if (info.attrs or {}).get("application_shape") not in (None, (str(width),)):
+                return None
+        if str((target_info.source_shape or target_info.shape)[1]) != str(width):
+            return None
+
+        attrs = source_info.attrs or {}
+        app_shape = tuple(map(str, attrs.get("application_shape", ())))
+        if len(app_shape) != 2 or app_shape[1] != str(width):
+            return None
+        if tuple(attrs.get("layout_operations", ())) != ("tile",):
+            return None
+
+        guard = dense_staging_memory_guard(context, (source,), (target,))
+        if guard == "false":
+            return None
+
+        ub_budget = 176 * 1024
+        batch = min(240, (ub_budget - 12 * 31) // (2 * width * 4))
+        if batch < 1:
+            return None
+        context.scheduled_metadata["ascendc_vector_tile"] = 1
+
+        return f"""const int64_t nt_block_total = (int64_t)GetBlockNum();
+const int64_t nt_rows_total = ({total}) / {width};
+const int64_t nt_units = (nt_rows_total + 31) / 32;
+const int64_t nt_chunk = ((nt_units + nt_block_total - 1) / nt_block_total) * 32;
+const int64_t nt_begin = (int64_t)GetBlockIdx() * nt_chunk;
+const int64_t nt_end = nt_begin + nt_chunk < nt_rows_total ? nt_begin + nt_chunk : nt_rows_total;
+if (({guard}) && ({total}) % {width} == 0 && ({app_shape[1]}) == {width}
+    && ((uintptr_t){gm[source]} % 32ULL) == 0
+    && ((uintptr_t){gm[target]} % 32ULL) == 0
+    && ((uintptr_t){gm[mean]} % 32ULL) == 0
+    && ((uintptr_t){gm[variance]} % 32ULL) == 0
+    && ((uintptr_t){gm[weight]} % 32ULL) == 0
+    && ((uintptr_t){gm[bias]} % 32ULL) == 0) {{
+    AscendC::TPipe pipe;
+    AscendC::TQue<AscendC::TPosition::VECIN, 1> nt_qx;
+    AscendC::TQue<AscendC::TPosition::VECOUT, 1> nt_qy;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> nt_m, nt_v, nt_w, nt_b, nt_r, nt_t, nt_o;
+    pipe.InitBuffer(nt_qx, 1, {batch * width} * sizeof(float));
+    pipe.InitBuffer(nt_qy, 1, {batch * width} * sizeof(float));
+    pipe.InitBuffer(nt_m, {width} * sizeof(float));
+    pipe.InitBuffer(nt_v, {width} * sizeof(float));
+    pipe.InitBuffer(nt_w, {width} * sizeof(float));
+    pipe.InitBuffer(nt_b, {width} * sizeof(float));
+    pipe.InitBuffer(nt_r, {width} * sizeof(float));
+    pipe.InitBuffer(nt_t, {width} * sizeof(float));
+    pipe.InitBuffer(nt_o, {width} * sizeof(float));
+    AscendC::GlobalTensor<float> nt_gx, nt_go, nt_gm, nt_gv, nt_gw, nt_gb;
+    nt_gx.SetGlobalBuffer((__gm__ float*)({gm[source]}), nt_rows_total * {width});
+    nt_go.SetGlobalBuffer((__gm__ float*)({gm[target]}), nt_rows_total * {width});
+    nt_gm.SetGlobalBuffer((__gm__ float*)({gm[mean]}), {width});
+    nt_gv.SetGlobalBuffer((__gm__ float*)({gm[variance]}), {width});
+    nt_gw.SetGlobalBuffer((__gm__ float*)({gm[weight]}), {width});
+    nt_gb.SetGlobalBuffer((__gm__ float*)({gm[bias]}), {width});
+    auto nt_mean = nt_m.Get<float>();
+    auto nt_variance = nt_v.Get<float>();
+    auto nt_weight = nt_w.Get<float>();
+    auto nt_bias = nt_b.Get<float>();
+    auto nt_rsqrt = nt_r.Get<float>();
+    auto nt_tmp = nt_t.Get<float>();
+    auto nt_ones = nt_o.Get<float>();
+    AscendC::DataCopy(nt_mean, nt_gm, {width});
+    AscendC::DataCopy(nt_variance, nt_gv, {width});
+    AscendC::DataCopy(nt_weight, nt_gw, {width});
+    AscendC::DataCopy(nt_bias, nt_gb, {width});
+    AscendC::Duplicate(nt_ones, 1.0f, {width});
+    // The four vectors were just written by MTE2 into plain TBufs, which carry
+    // no queue of their own, so the vector pipe has to be told to wait.
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+    // The column vectors are loop invariant, so the whole tail is folded here.
+    AscendC::Adds(nt_tmp, nt_variance, {epsilon:.10g}f, {width});
+    AscendC::Sqrt(nt_variance, nt_tmp, {width});
+    AscendC::Div(nt_rsqrt, nt_ones, nt_variance, {width});
+    AscendC::BinaryRepeatParams nt_bcast{{1, 1, 1, 8, 8, 0}};
+    for (int64_t nt_row = nt_begin; nt_row < nt_end; nt_row += {batch}) {{
+        const int64_t nt_count = (nt_row + {batch} <= nt_end) ? {batch} : (nt_end - nt_row);
+        auto nt_x = nt_qx.AllocTensor<float>();
+        AscendC::DataCopy(nt_x, nt_gx[nt_row * {width}], nt_count * {width});
+        nt_qx.EnQue(nt_x);
+        nt_x = nt_qx.DeQue<float>();
+        auto nt_y = nt_qy.AllocTensor<float>();
+        AscendC::Sub(nt_y, nt_x, nt_mean, {width}, (uint8_t)nt_count, nt_bcast);
+        AscendC::Mul(nt_y, nt_y, nt_rsqrt, {width}, (uint8_t)nt_count, nt_bcast);
+        AscendC::Mul(nt_y, nt_y, nt_weight, {width}, (uint8_t)nt_count, nt_bcast);
+        AscendC::Add(nt_y, nt_y, nt_bias, {width}, (uint8_t)nt_count, nt_bcast);
+        nt_qx.FreeTensor(nt_x);
+        nt_qy.EnQue(nt_y);
+        nt_y = nt_qy.DeQue<float>();
+        AscendC::DataCopyPad(nt_go[nt_row * {width}], nt_y,
+            AscendC::DataCopyExtParams{{1, (uint32_t)(nt_count * {width} * sizeof(float)), 0, 0, 0}});
+        nt_qy.FreeTensor(nt_y);
+    }}
+}} else {{
+SCALAR_BODY_PLACEHOLDER
+}}"""
+
     def render_module(self, context: ModuleRenderContext) -> str:
         if os.environ.get("NINETOOTHED_DEBUG_SSA"):
             import sys as _sys
@@ -3229,6 +3449,15 @@ SCALAR_BODY_PLACEHOLDER
             if cube_body is not None or row_reduce_body is not None
             else self._row_normalize_plan(context, gm, total)
         )
+        column_body = (
+            None
+            if cube_body is not None or row_reduce_body is not None
+            else self._column_broadcast_norm_plan(context, gm, total)
+        )
+        if column_body is not None:
+            row_reduce_body = column_body
+            vector_body = None
+            selected = None
         affine_norm_body = (
             None
             if cube_body is not None or row_reduce_body is not None
