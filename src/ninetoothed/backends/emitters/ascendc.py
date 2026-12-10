@@ -2020,6 +2020,11 @@ SCALAR_BODY_PLACEHOLDER
             source, prefix_steps = prefix
             expected = str(reduce_op.results[0].name)
             for step in operations[reduce_index + 1 : -1]:
+                if step.opcode in {"arith.constant", "dtype.constant"}:
+                    # The epsilon of ``sum + eps`` is read through ``literals``
+                    # when the add is visited; the constant itself is not a
+                    # step in the value chain.
+                    continue
                 if len(step.results) != 1:
                     return None
                 step_names = [str(value) for value in step.operands]
