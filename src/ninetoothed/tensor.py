@@ -271,6 +271,16 @@ class Tensor:
         for self_size, tile_size, stride, spacing in zip(
             self.shape, tile_shape, strides, dilation
         ):
+            whole = (
+                isinstance(tile_size, int)
+                and tile_size == -1
+                and isinstance(stride, int)
+                and stride == -1
+                and isinstance(spacing, int)
+                and spacing == 1
+                and isinstance(self_size, Symbol)
+            )
+
             if tile_size == -1:
                 tile_size = self_size
 
@@ -283,8 +293,17 @@ class Tensor:
 
                 return (x + y - 1) // y
 
+            # A tile covering a whole symbolic dimension yields exactly one tile:
+            # ``(n - (n - 1) - 1 + n - 1) // n + 1 == 1`` for every ``n >= 1``
+            # (for ``n == 0`` the general formula divides by zero).  Folding it
+            # removes runtime integer divisions and modulos by ``n`` from every
+            # index expression derived from the outer shape, on all backends.
             new_size = (
-                (
+                -1
+                if stride == 0
+                else 1
+                if whole
+                else (
                     _div(
                         self_size - spacing * (tile_size - 1) - 1,
                         stride,
@@ -292,8 +311,6 @@ class Tensor:
                     )
                     + 1
                 )
-                if stride != 0
-                else -1
             )
 
             outer_shape.append(new_size)

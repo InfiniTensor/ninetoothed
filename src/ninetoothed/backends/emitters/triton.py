@@ -67,6 +67,11 @@ class TritonTarget(EmitterTarget):
     def vector_reduce(self, operator: str, operand: str, axis: int) -> str:
         return f"tl.{operator}({operand}, axis={axis})"
 
+    def packed_row_reduce(self, operator: str, operand: str, rows: int) -> str:
+        tile = f"tl.broadcast_to({operand}, ({rows}, BLOCK))"
+
+        return f"{self.vector_reduce(operator, tile, 1)}[:, None]"
+
     def dtype_sample(self, dtype: str) -> str:
         return f"tl.full((), 1, tl.{common.normalize_dtype(dtype)})"
 
@@ -636,8 +641,11 @@ class TritonTarget(EmitterTarget):
             block = "1"
             offsets = program_id
         elif context.vector_program:
-            block = f"triton.next_power_of_2({context.total})"
+            block = f"max(1, triton.next_power_of_2({context.total}))"
             offsets = "tl.arange(0, BLOCK)"
+
+            if context.packed_row_count is not None:
+                offsets += "[None, :]"
         else:
             block = str(block_size)
             offsets = f"{program_id} * BLOCK + tl.arange(0, BLOCK)"
@@ -700,10 +708,21 @@ class TritonTarget(EmitterTarget):
             launch_grid = f"({program_count},)"
 
         if not uses_grid_stride_loop:
+            packed = ""
+
+            if context.packed_row_count is not None:
+                rows = schedule["rows_per_program"]
+                packed = (
+                    f"nt_row = {program_id} * {rows} + tl.arange(0, {rows})[:, None]\n"
+                    f"nt_row_active = nt_row < ({context.packed_row_count})\n"
+                    f"nt_packed_row = tl.minimum(nt_row, ({context.packed_row_count}) - 1)\n"
+                )
+
             kernel_body = (
                 f"offsets = {offsets}\n"
                 f"{self.index_name} = offsets\n"
                 f"mask = {mask}\n"
+                f"{packed}"
                 f"{body}"
             )
 

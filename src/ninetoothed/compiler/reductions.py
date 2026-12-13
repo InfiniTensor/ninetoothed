@@ -34,6 +34,7 @@ class ReductionDomain:
     store_shapes: tuple[tuple[str, ...], ...] = ()
     program_shapes: tuple[tuple[str, ...], ...] = ()
     program_constraints: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = ()
+    shape_constraints: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = ()
     program_compatible: bool = True
 
     @property
@@ -61,6 +62,7 @@ class ReductionDomain:
             "store_shapes": self.store_shapes,
             "program_shapes": self.program_shapes,
             "program_constraints": self.program_constraints,
+            "shape_constraints": self.shape_constraints,
             "program_compatible": self.program_compatible,
             "extent": self.extent,
             "parallel_axes": self.parallel_axes,
@@ -68,8 +70,17 @@ class ReductionDomain:
         }
 
 
-def analyze_reductions(program: ssa.Program, tensors=()) -> Mapping[str, Any]:
-    """Return reduction domains and a conservative shared schedule contract."""
+def analyze_reductions(
+    program: ssa.Program, tensors=(), *, runtime_shape_checks=False
+) -> Mapping[str, Any]:
+    """Return reduction domains and a conservative shared schedule contract.
+
+    With ``runtime_shape_checks`` the caller promises to validate the returned
+    ``shape_constraints`` (pairs of tile shapes that must be equal dimension by
+    dimension) before every launch, which lets stores whose target tile differs
+    from the value only by symbolic extents (``x.size(1)`` vs ``out.size(1)``)
+    keep the row-vector schedule.
+    """
     value_types = _value_types(program)
     scoped_operations = tuple(_walk_program(program))
     users = _users(scoped_operations)
@@ -126,6 +137,7 @@ def analyze_reductions(program: ssa.Program, tensors=()) -> Mapping[str, Any]:
                 or operation.attrs.get("axis") is None
                 and str(operand_type.shape[0]) == "1"
             ),
+            runtime_shape_checks=runtime_shape_checks,
         )
         domains.append(domain)
 
@@ -222,6 +234,7 @@ def _domain(
     tensor_specs,
     *,
     allow_single_row_broadcast=False,
+    runtime_shape_checks=False,
 ):
     if len(operation.operands) != 1 or len(operation.results) != 1:
         raise ValueError(
@@ -275,7 +288,7 @@ def _domain(
             f"{result_shape}, expected {expected_kind}{expected_shape}."
         )
 
-    compatible, consumer_reason = _consumer_contract(
+    compatible, consumer_reason, store_constraints = _consumer_contract(
         result.name,
         users,
         axis=axis,
@@ -283,6 +296,7 @@ def _domain(
         result_shape=result_shape,
         value_types=value_types,
         allow_single_row_broadcast=allow_single_row_broadcast,
+        runtime_shape_checks=runtime_shape_checks,
     )
     stores = _reachable_stores(
         result.name,
@@ -329,6 +343,7 @@ def _domain(
             store_shapes=store_shapes,
             program_shapes=program_shapes,
             program_constraints=program_constraints,
+            shape_constraints=store_constraints,
             program_compatible=program_compatible,
         ),
         rejection,
@@ -344,6 +359,7 @@ def _consumer_contract(
     result_shape,
     value_types,
     allow_single_row_broadcast=False,
+    runtime_shape_checks=False,
 ):
     broadcast_shape = input_shape[:axis] + ("1",) + input_shape[axis + 1 :]
     allowed_shapes = {(), result_shape, broadcast_shape, input_shape}
@@ -359,6 +375,7 @@ def _consumer_contract(
         )
     ]
     seen = set()
+    store_constraints = []
 
     while pending:
         value, broadcast_ready = pending.pop()
@@ -397,9 +414,23 @@ def _consumer_contract(
                         )
                     )
                 ):
-                    return False, (
-                        "store target does not match the reduction value domain"
-                    )
+                    stored_shape = tuple(str(dim) for dim in stored_type.shape)
+                    target_dims = tuple(str(dim) for dim in target_shape)
+
+                    if not (
+                        runtime_shape_checks
+                        and _symbolically_alignable(stored_shape, target_dims)
+                    ):
+                        return (
+                            False,
+                            ("store target does not match the reduction value domain"),
+                            (),
+                        )
+
+                    # Same rank and the same unit axes; the symbolic extents
+                    # (for example ``x.size(1)`` and ``out.size(1)``) can only be
+                    # compared at launch, so record a runtime constraint.
+                    store_constraints.append((stored_shape, target_dims))
 
                 continue
 
@@ -407,8 +438,10 @@ def _consumer_contract(
                 continue
 
             if not _supported_consumer(operation.opcode) or not operation.results:
-                return False, (
-                    f"consumer `{operation.opcode}` is not row-vector compatible"
+                return (
+                    False,
+                    (f"consumer `{operation.opcode}` is not row-vector compatible"),
+                    (),
                 )
 
             if operation.opcode == "tensor.view":
@@ -422,7 +455,11 @@ def _consumer_contract(
                 view_contract = _broadcast_view_contract(operation, axis, source_shape)
 
                 if view_contract is None:
-                    return False, ("tensor view does not preserve the reduction domain")
+                    return (
+                        False,
+                        ("tensor view does not preserve the reduction domain"),
+                        (),
+                    )
 
                 consumer_broadcast_ready |= view_contract
 
@@ -430,10 +467,14 @@ def _consumer_contract(
                 shape = tuple(str(dim) for dim in consumer_result.type.shape)
 
                 if shape not in allowed_shapes:
-                    return False, "consumer shape is not in the reduction domain"
+                    return False, "consumer shape is not in the reduction domain", ()
 
                 if shape == input_shape and not consumer_broadcast_ready:
-                    return False, ("consumer broadcast does not preserve parallel axes")
+                    return (
+                        False,
+                        ("consumer broadcast does not preserve parallel axes"),
+                        (),
+                    )
 
                 pending.append(
                     (
@@ -442,7 +483,28 @@ def _consumer_contract(
                     )
                 )
 
-    return True, None
+    return True, None, tuple(sorted(set(store_constraints)))
+
+
+def _symbolically_alignable(stored_shape, target_shape):
+    """Whether two tile shapes can only differ by symbolic, runtime-equal extents."""
+    if len(stored_shape) != len(target_shape):
+        return False
+
+    for stored, target in zip(stored_shape, target_shape):
+        if stored == target:
+            continue
+
+        stored_static = _static_integer_expression(stored)
+        target_static = _static_integer_expression(target)
+
+        if stored_static is not None and target_static is not None:
+            return False
+
+        if "1" in (stored, target):
+            return False
+
+    return True
 
 
 def _reachable_stores(
@@ -742,6 +804,7 @@ def _schedule_contract(domains, rejections):
             domain.result_shape,
             domain.program_shapes,
             domain.program_constraints,
+            domain.shape_constraints,
         )
         for domain in live_domains
     }
@@ -765,6 +828,9 @@ def _schedule_contract(domains, rejections):
         "parallel_shape": domain.parallel_shape,
         "program_shape": domain.program_shapes[0],
         "program_constraints": domain.program_constraints,
+        "shape_constraints": tuple(
+            sorted({c for item in live_domains for c in item.shape_constraints})
+        ),
         "reductions": tuple(item.result for item in live_domains),
     }
 

@@ -237,12 +237,14 @@ def _static_integer(value) -> int | None:
         return None
 
 
-def _reduction_program_domain(schedule, target, reduction_coordinate, *, group=None):
+def _reduction_program_domain(
+    schedule, target, reduction_coordinate, *, group=None, packed=False
+):
     axes = tuple(str(axis) for axis in schedule.get("value_shape", ()))
     reduction_axis = int(schedule["axis"])
     parallel_shape = tuple(str(axis) for axis in schedule.get("parallel_shape", ()))
     parallel_total = _product(parallel_shape)
-    program_index = target.program_id(0)
+    program_index = "nt_packed_row" if packed else target.program_id(0)
     grouped = bool(group)
     groups = group.get("groups_per_tile", 1) if grouped else 1
     parallel_index = (
@@ -462,6 +464,18 @@ def _render_source(
         and not vector_block_program
         and not cooperative_reduction_program
     )
+    rows_per_program = (
+        program.metadata["schedule"].get("rows_per_program", 1)
+        if vector_reduction_program
+        else 1
+    )
+    packed_row_count = None
+
+    if rows_per_program > 1:
+        reduction_schedule = dict(reduction_schedule) | {
+            "rows_per_program": rows_per_program,
+        }
+
     native_block_program = bool(
         target.can_emit_native_matmul(kernel)
         and split_outer_inner
@@ -504,7 +518,14 @@ def _render_source(
             target,
             "offsets" if vector_reduction_program else "0",
             group=row_group if group_mapping == "cooperative-loop" else None,
+            packed=rows_per_program > 1,
         )
+
+        if rows_per_program > 1:
+            packed_row_count = grid_total
+            grid_total = (
+                f"(({grid_total}) + {rows_per_program - 1}) // {rows_per_program}"
+            )
     elif group_mapping == "scalar-tile":
         axes = value_axes
         groups = row_group.get("groups_per_tile", 1)
@@ -623,6 +644,7 @@ def _render_source(
         ),
         scalar_program=vector_scalar_program,
         cooperative_reduction_program=cooperative_reduction_program,
+        packed_row_count=packed_row_count,
     )
     context = target.schedule_context(context)
 
@@ -1121,6 +1143,10 @@ def _mask_for_axes(axes: tuple[str, ...], ctx: _EmitContext) -> str | None:
     return _mask_for_coords(_current_coords(axes, ctx), ctx)
 
 
+def _packed_rows(ctx: _EmitContext) -> int:
+    return (ctx.reduction_schedule or {}).get("rows_per_program", 1)
+
+
 def _emit_operation(op: ssa.Operation, ctx: _EmitContext) -> None:
     if op.opcode == "scf.yield":
         return
@@ -1200,6 +1226,12 @@ def _emit_operation(op: ssa.Operation, ctx: _EmitContext) -> None:
                 if indexed_store or extract_indices
                 else _mask_for_axes(_value_axes(tensor, ctx), ctx)
             )
+
+            if _packed_rows(ctx) > 1:
+                # Clamped tail rows may read the final row but must not write it.
+                base_mask = "nt_row_active"
+                store_index = f"({store_index}) + 0 * nt_packed_row"
+
             mask = _store_mask(
                 ctx.target,
                 base_mask,
@@ -1320,7 +1352,12 @@ def _emit_value(name: str, ctx: _EmitContext) -> str:
             if mask is not None:
                 operand = ctx.target.where(mask, operand, identity)
 
-            expr = ctx.target.vector_reduce(operator, operand, 0)
+            rows = _packed_rows(ctx)
+            expr = (
+                ctx.target.packed_row_reduce(operator, operand, rows)
+                if rows > 1
+                else ctx.target.vector_reduce(operator, operand, 0)
+            )
             ctx.lines.append(ctx.target.local_decl(result_type, local, expr))
             ctx.memo[name] = local
 
@@ -2753,10 +2790,15 @@ def _load_tensor_at(
     if ctx.vector_program:
         base_mask = _mask_for_coords(coords, ctx)
 
-        if _coords_use_reduction_lane(coords, ctx) and not _index_expr_is_vector(
-            source_index, ctx
+        if _coords_use_reduction_lane(coords, ctx) and not (
+            _coords_use_reduction_lane((source_index,), ctx)
+            if _packed_rows(ctx) > 1
+            else _index_expr_is_vector(source_index, ctx)
         ):
             source_index = f"({source_index}) + 0 * ({ctx.reduction_lane})"
+
+        if _packed_rows(ctx) > 1:
+            source_index = f"({source_index}) + 0 * nt_packed_row"
     elif extract_indices:
         base_mask = None
 

@@ -7,6 +7,7 @@ import shutil
 import struct
 import sys
 import tempfile
+import threading
 import weakref
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -404,7 +405,7 @@ class _RuntimeValueContract:
         storage_offset_value = storage_offset() if storage_offset_callable else None
         scalar_value = None
 
-        if compare_scalar_tensor and not shape:
+        if compare_scalar_tensor and hasattr(value, "item"):
             item = value.item()
             scalar_value = (type(item), item)
 
@@ -973,21 +974,216 @@ def _arm_prepared_runtime_launch(prepared, callback, token):
     )
 
 
+def _runtime_layout_key(args, kwargs):
+    """Return a key shared by calls that differ only in their data pointers.
+
+    Tensors contribute type, shape, stride, dtype and device; other values
+    their type and literal key.  The memory-overlap pattern between tensor
+    arguments is part of the key so that aliasing calls never reuse a
+    non-aliasing launch (or vice versa).  ``None`` means "do not reuse".
+    """
+    parts = []
+    spans = []
+
+    for value in (*args, *kwargs.values()):
+        shape = getattr(value, "shape", None)
+
+        if shape is not None and hasattr(value, "dtype"):
+            # Nested/jagged tensors carry symbolic sizes and owner offsets;
+            # leave them to the fully verified path.
+            device = getattr(value, "device", None)
+
+            if device is None or getattr(value, "is_nested", False):
+                return None
+
+            try:
+                shape = tuple(int(size) for size in shape)
+                stride = tuple(int(step) for step in value.stride())
+                start = int(value.data_ptr())
+                itemsize = int(value.element_size())
+            except Exception:  # noqa: BLE001
+                return None
+
+            if not shape or any(step < 0 for step in stride):
+                return None
+
+            extent = (
+                0
+                if any(size == 0 for size in shape)
+                else (sum((size - 1) * step for size, step in zip(shape, stride)) + 1)
+                * itemsize
+            )
+            parts.append((type(value), shape, stride, value.dtype, device))
+            spans.append((start, start + extent, id(value)))
+            continue
+
+        if not _is_cacheable_runtime_literal(value):
+            return None
+
+        parts.append((type(value), _runtime_literal_key(value)))
+
+    overlaps = tuple(
+        (first, second, spans[first][2] == spans[second][2])
+        for first in range(len(spans))
+        for second in range(first + 1, len(spans))
+        if spans[first][2] == spans[second][2]
+        or spans[first][0] < spans[second][1]
+        and spans[second][0] < spans[first][1]
+    )
+
+    return len(args), tuple(kwargs), tuple(parts), overlaps
+
+
+def _layout_replay_guard(layout, args, kwargs):
+    """Check a validated layout without rebuilding its key or tensor spans."""
+    torch = sys.modules.get("torch")
+
+    if torch is None:
+        return None
+
+    tensor_type = torch.Tensor
+    npos, names, parts, overlaps = layout
+    tensors = []
+    literals = []
+
+    for index, (value, part) in enumerate(
+        zip((*args, *kwargs.values()), parts, strict=True)
+    ):
+        if type(value) is tensor_type and value.layout is torch.strided:
+            _, shape, stride, dtype, device = part
+            span = (
+                (sum((size - 1) * step for size, step in zip(shape, stride)) + 1)
+                * value.element_size()
+                if all(shape)
+                else 0
+            )
+            tensors.append((index, shape, stride, dtype, device, span))
+        elif type(value) in (type(None), bool, int, float, complex, str, bytes):
+            literals.append((index, *part))
+        else:
+            return None
+
+    if not tensors:
+        return None
+
+    alias = {(i, j): same for i, j, same in overlaps}
+    pairs = tuple(
+        (i, j, tensors[i][0], tensors[j][0], alias.get((i, j)))
+        for i in range(len(tensors))
+        for j in range(i + 1, len(tensors))
+    )
+    strided = torch.strided
+
+    def matches(args, kwargs):
+        if len(args) != npos or (tuple(kwargs) if kwargs else ()) != names:
+            return False
+
+        values = (*args, *kwargs.values()) if names else args
+
+        for index, expected_type, key in literals:
+            value = values[index]
+
+            if type(value) is not expected_type or _runtime_literal_key(value) != key:
+                return False
+
+        starts = []
+        ends = []
+
+        for index, shape, stride, dtype, device, span in tensors:
+            value = values[index]
+
+            if (
+                type(value) is not tensor_type
+                or value.layout is not strided
+                or value.is_nested
+                or value.dtype is not dtype
+                or value.shape != shape
+                or value.stride() != stride
+                or value.device != device
+            ):
+                return False
+
+            try:
+                start = value.data_ptr()
+            except RuntimeError:
+                # Torch transforms can expose a strided Tensor without storage.
+                # As in _runtime_layout_key, leave it to the ordinary path.
+                return False
+
+            starts.append(start)
+            ends.append(start + span)
+
+        for i, j, first, second, expected in pairs:
+            same = values[first] is values[second]
+
+            if same or (starts[i] < ends[j] and starts[j] < ends[i]):
+                if same is not expected:
+                    return False
+            elif expected is not None:
+                return False
+        return True
+
+    return matches
+
+
+def _reusable_layout_launch(prepared):
+    """Strip a prepared launch to what a pointer-independent replay needs."""
+    plan = prepared.invocation_plan
+
+    if (
+        prepared.empty
+        or not getattr(plan, "reusable_by_layout", False)
+        or prepared.binding_plan is None
+        or prepared.binding_plan.jagged_owners
+        or any(
+            contract.scalar_value is not None for contract in prepared.guard.positional
+        )
+        or any(
+            contract.scalar_value is not None for _, contract in prepared.guard.keywords
+        )
+    ):
+        return None
+
+    # Static invocations read every tensor from the current call; drop the
+    # binding plan and owner references so no previous tensor is retained.
+    return replace(prepared, binding_plan=None, owner_refs=None, cache_token=None)
+
+
 def _verified_runtime_launch(launch):
+    lock = threading.RLock()
     active_identity = None
     active = None
     prepared_calls = {}
+    layouts = {}
+    active_layout = None
+
+    def remember_layout(layout, prepared, args, kwargs):
+        nonlocal active_layout
+        reusable = None if layout is None else _reusable_layout_launch(prepared)
+
+        if reusable is None:
+            return
+
+        guard = _layout_replay_guard(layout, args, kwargs)
+
+        with lock:
+            _remember_verified_runtime_call(layouts, layout, reusable)
+
+            if guard is not None:
+                active_layout = (guard, reusable)
 
     def evict(identity, token):
         nonlocal active, active_identity
-        cached = prepared_calls.get(identity)
 
-        if cached is not None and cached.cache_token is token:
-            prepared_calls.pop(identity, None)
+        with lock:
+            cached = prepared_calls.get(identity)
 
-        if active is not None and active.cache_token is token:
-            active = None
-            active_identity = None
+            if cached is not None and cached.cache_token is token:
+                prepared_calls.pop(identity, None)
+
+            if active is not None and active.cache_token is token:
+                active = None
+                active_identity = None
 
     def activate(identity, prepared):
         nonlocal active, active_identity
@@ -1003,14 +1199,22 @@ def _verified_runtime_launch(launch):
         prepared = _arm_prepared_runtime_launch(prepared, collected, token)
 
         if prepared is not None:
-            _remember_verified_runtime_call(prepared_calls, identity, prepared)
-            activate(identity, prepared)
+            with lock:
+                _remember_verified_runtime_call(prepared_calls, identity, prepared)
+                activate(identity, prepared)
 
         return prepared
 
     def verified(*args, **kwargs):
-        active_snapshot = active
-        active_identity_snapshot = active_identity
+        recent = active_layout
+
+        if recent is not None and recent[0](args, kwargs):
+            return recent[1].invoker(recent[1], args, kwargs)
+
+        with lock:
+            active_snapshot = active
+            active_identity_snapshot = active_identity
+
         call_key = (
             active_snapshot.guard.call_key(args, kwargs)
             if active_snapshot is not None
@@ -1039,7 +1243,8 @@ def _verified_runtime_launch(launch):
                 kwargs,
             )
 
-        cached = prepared_calls.pop(identity, None)
+        with lock:
+            cached = prepared_calls.pop(identity, None)
 
         if cached is not None and cached.matches(
             args,
@@ -1047,12 +1252,22 @@ def _verified_runtime_launch(launch):
             identity_verified=True,
             call_key=call_key,
         ):
-            prepared_calls[identity] = cached
-            activate(identity, cached)
+            with lock:
+                _remember_verified_runtime_call(prepared_calls, identity, cached)
+                activate(identity, cached)
 
             return cached.invoker(cached, args, kwargs)
 
+        layout = _runtime_layout_key(args, kwargs)
+
+        with lock:
+            reuse = layouts.get(layout) if layout is not None else None
+
+        if reuse is not None:
+            return reuse.invoker(reuse, args, kwargs)
+
         prepared = launch._ninetoothed_prepare(args, kwargs)
+        remember_layout(layout, prepared, args, kwargs)
         cached_prepared = remember(
             _two_tensor_call_identity(prepared.guard.two_tensor_state)
             if prepared.guard.two_tensor_state is not None
@@ -1260,6 +1475,29 @@ def _runtime_wrapper(
             return result
         return _first_output(abi, public)
 
+    # Binding an accelerator scalar calls item(), which synchronizes the host
+    # and invalidates an active device graph capture.
+    scalar_sources = {
+        binding.source
+        for binding in abi.kernel_args
+        if binding.kind in {"scalar", "constexpr", "meta"}
+    }
+
+    def can_capture(args, kwargs):
+        public = dict(zip(abi.public_args, args)) | kwargs
+
+        for name in scalar_sources:
+            value = public.get(name)
+            device = getattr(value, "device", None)
+
+            if hasattr(value, "item") and getattr(device, "type", device) not in (
+                None,
+                "cpu",
+            ):
+                return False
+        return True
+
+    launch._ninetoothed_can_capture = can_capture
     launch._ninetoothed_prepare = prepare
     launch._ninetoothed_invoke_prepared = invoke
 

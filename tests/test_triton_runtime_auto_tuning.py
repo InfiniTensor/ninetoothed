@@ -1,6 +1,7 @@
 import functools
 import gc
 import inspect
+import threading
 import uuid
 import weakref
 from types import SimpleNamespace
@@ -12,6 +13,7 @@ import ninetoothed
 import ninetoothed.auto_tuner as auto_tuner
 import ninetoothed.backends.materializers.triton as triton_materializer
 import ninetoothed.compiler.runtime as runtime
+import ninetoothed.language as ntl
 from ninetoothed import Tensor
 from ninetoothed.compiler import DEFAULT_COMPILER, CompileRequest
 from ninetoothed.ir import LaunchABI, LaunchBinding
@@ -26,6 +28,14 @@ def _arrangement(input, other, output):
 
 def _application(input, other, output):
     output = input + other  # noqa: F841
+
+
+def _dynamic_row_arrangement(input, output):
+    return input.tile((1, -1)), output.tile((1,))
+
+
+def _dynamic_row_sum(input, output):
+    output = ntl.sum(input, axis=1)  # noqa: F841
 
 
 def _control_dependent_inplace_arrangement(output):
@@ -98,6 +108,18 @@ def _contiguous_stride(shape):
         result.append(stride)
         stride *= size
     return tuple(reversed(result))
+
+
+def test_layout_key_distinguishes_scalar_types_and_device_indices():
+    def key(value):
+        return runtime._runtime_layout_key((value,), {})
+
+    assert len({key(True), key(1), key(1.0), key(0.0), key(-0.0)}) == 5
+    assert key(_FakeTensor((4,), device="cuda:0")) != key(
+        _FakeTensor((4,), device="cuda:1")
+    )
+    assert key(_FakeTensor(())) is None
+    assert key(_FakeTensor((4,), stride=(-1,))) is None
 
 
 class _FakeTuner:
@@ -208,6 +230,7 @@ def test_triton_single_and_plain_materialization_use_verified_launch(
             kernel_name="verified_runtime",
             primary_source="",
             entrypoint="launch",
+            metadata={},
         ),
         launch_abi=abi,
         launch_plan=SimpleNamespace(
@@ -348,6 +371,14 @@ def test_verified_runtime_launch_preserves_argument_errors():
 
     with pytest.raises(TypeError, match="Unknown kernel arguments"):
         launch(value, 2, unknown=True)
+
+
+def test_optional_tensor_device_does_not_break_verified_launch():
+    launch, calls = _verified_runtime_fixture()
+    tensor = _FakeTensor((4,))
+    del tensor.device
+    launch(tensor)
+    assert calls == [(tensor,)]
 
 
 def test_verified_runtime_fast_key_defers_invalid_tensor_to_validation():
@@ -541,6 +572,90 @@ def test_triton_prepared_invocation_caches_grid_without_launching(monkeypatch):
 
     with pytest.raises(ValueError, match="positive"):
         prepare(("pointer", 0))
+
+
+def test_layout_replay_preserves_repeated_argument_slots(monkeypatch):
+    received = []
+
+    class Kernel:
+        def __getitem__(self, grid):
+            return lambda *args: received.append(args)
+
+    kernel = Kernel()
+    monkeypatch.setitem(globals(), "_prepared_test_kernel", kernel)
+
+    def generated(left, right):
+        _prepared_test_kernel[(1,)](left, right)
+
+    abi = LaunchABI(
+        public_args=("left", "right"),
+        kernel_args=tuple(
+            LaunchBinding(name=name, kind="tensor", source=name)
+            for name in ("left", "right")
+        ),
+    )
+    prepare = triton_materializer._triton_prepare_invocation(generated, kernel)
+    launch = runtime._verified_runtime_launch(
+        runtime._runtime_wrapper(generated, abi, prepare_invocation=prepare)
+    )
+    left = _FakeTensor((4,), data_ptr=100)
+    right = _FakeTensor((4,), data_ptr=104)
+    launch(left, left)
+    launch(left, right)
+    assert received == [(left, left), (left, right)]
+
+
+def test_concurrent_layout_insertions_evict_safely(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    entered = threading.Event()
+    finished = threading.Event()
+
+    class FirstDtype:
+        def __hash__(self):
+            # Pause only the first eviction, while hashing the oldest key.
+            if armed.is_set() and not entered.is_set():
+                entered.set()
+                finished.wait(1)
+            return 123
+
+    class Kernel:
+        def __getitem__(self, grid):
+            return lambda x: None
+
+    kernel = Kernel()
+    monkeypatch.setitem(globals(), "_prepared_test_kernel", kernel)
+
+    def generated(x):
+        _prepared_test_kernel[(1,)](x)
+
+    abi = LaunchABI(
+        public_args=("x",),
+        kernel_args=(LaunchBinding(name="x", kind="tensor", source="x"),),
+    )
+    prepare = triton_materializer._triton_prepare_invocation(generated, kernel)
+    launch = runtime._verified_runtime_launch(
+        runtime._runtime_wrapper(generated, abi, prepare_invocation=prepare)
+    )
+    armed = threading.Event()
+    capacity = runtime._VERIFIED_RUNTIME_CALL_CACHE_SIZE
+
+    for size in range(1, capacity + 1):
+        launch(_FakeTensor((size,), dtype=FirstDtype() if size == 1 else "float32"))
+
+    armed.set()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(launch, _FakeTensor((capacity + 1,)))
+        # An eviction that does not hash the old key needs no interleaving.
+        entered.wait(1)
+
+        try:
+            launch(_FakeTensor((capacity + 2,)))
+        finally:
+            finished.set()
+
+        pending.result()
 
 
 def test_triton_direct_winner_reuses_verified_binding_and_restores_aba(monkeypatch):
@@ -1118,6 +1233,40 @@ def test_triton_tuple_configurations_are_benchmarked_and_cached(device, monkeypa
     assert len(benchmarked) == 2
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("requested_warps", (None, (4, 8, 1)))
+def test_triton_symbolic_row_warps_respect_bound_block(requested_warps, monkeypatch):
+    benchmarked = []
+
+    def benchmark(function, args, kwargs):
+        benchmarked.append(function)
+        function(*args, **kwargs)
+
+        return float(len(benchmarked))
+
+    monkeypatch.setattr(auto_tuner, "_default_benchmark", benchmark)
+    handle = ninetoothed.make(
+        _dynamic_row_arrangement,
+        _dynamic_row_sum,
+        (Tensor(2), Tensor(1)),
+        backend="triton",
+        kernel_name=f"dynamic_row_warps_{uuid.uuid4().hex}",
+        num_warps=requested_warps,
+    )
+
+    for width, expected_warps, expected_benchmarks in (
+        (32, 1 if requested_warps is None else 4, 0 if requested_warps is None else 3),
+        (33, 4, 3 if requested_warps is None else 6),
+        (32, 1 if requested_warps is None else 4, 3 if requested_warps is None else 6),
+    ):
+        input = torch.randn((43, width), device="cuda")
+        output = torch.empty(43, device=input.device)
+        handle(input, output)
+        torch.testing.assert_close(output, input.sum(dim=1))
+        assert handle._selected_tuning_candidate["num_warps"] == expected_warps
+        assert len(benchmarked) == expected_benchmarks
+
+
 @pytest.mark.parametrize("device", get_available_devices())
 def test_triton_prepared_cache_releases_gpu_tensor_storage(device):
     handle = ninetoothed.make(
@@ -1246,3 +1395,48 @@ def test_auto_tuner_retries_transient_candidate_failures(tmp_path, monkeypatch):
     )
     assert second(1) == 4
     assert len(benchmarked) == 2
+
+
+def test_triton_selection_survives_evicted_prepared_calls():
+    launch, tuner, _, calls = _runtime_fixture()
+
+    # Each call passes a fresh tensor that dies right after it, which evicts
+    # the prepared launch; the tuning selection must still be reused.
+    for _ in range(4):
+        tensor = _FakeTensor((4,))
+        assert launch(tensor) is tensor
+        calls.clear()
+        del tensor
+        gc.collect()
+
+    assert tuner.calls == 1
+
+
+def test_row_vector_validator_does_not_cache_the_tensor_owner():
+    abi = LaunchABI(
+        public_args=("width",),
+        kernel_args=(LaunchBinding(name="width", kind="meta", source="width"),),
+    )
+    validator = triton_materializer._runtime_vector_validator(
+        SimpleNamespace(
+            launch_abi=abi,
+            artifact=SimpleNamespace(
+                metadata={
+                    "vector_numel_limit": 16,
+                    "ssa_schedule": {
+                        "reduction": {"mode": "row-vector", "extent": "width"}
+                    },
+                }
+            ),
+        )
+    )
+    width = torch.tensor(8)
+    ref = weakref.ref(width)
+    validator({"width": width})
+    width.fill_(32)
+
+    with pytest.raises(triton_materializer.RowVectorExtentError):
+        validator({"width": width})
+
+    del width
+    assert ref() is None
