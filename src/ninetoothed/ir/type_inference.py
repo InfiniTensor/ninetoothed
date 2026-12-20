@@ -100,7 +100,7 @@ def _normalize_subscript(type_, node, *, source=False):
                     and (
                         item.upper is None
                         or (
-                            dim < len(shape)
+                            0 <= dim < len(shape)
                             and str(shape[dim]).isdecimal()
                             and isinstance(item.upper, ast.Constant)
                             and type(item.upper.value) is int

@@ -9,6 +9,7 @@ import pytest
 import ninetoothed as nt
 import ninetoothed.language as ntl
 from ninetoothed.compiler import Compiler, CompileRequest
+from ninetoothed.errors import LoweringError
 from ninetoothed.ir import ssa
 from ninetoothed.ir.module import verify_module
 
@@ -265,7 +266,6 @@ def _dtype_conditional_store(x, out):
 
 def test_dtype_binding_preserves_type_selected_control_flow():
     from ninetoothed.compiler.specialization import specialize_module
-    from ninetoothed.errors import LoweringError
 
     compiler = Compiler()
     request = CompileRequest(
@@ -387,6 +387,10 @@ def _cropped_slice(x, out):
     out = x[:16]  # noqa: F841
 
 
+def _too_many_indices(x, out):
+    out = x[..., :32, 0, 0]  # noqa: F841
+
+
 def test_identity_slices_keep_the_frozen_view_contract():
     compiler = Compiler()
     request = CompileRequest(
@@ -413,6 +417,9 @@ def test_identity_slices_keep_the_frozen_view_contract():
 
     with pytest.raises(ssa.VerificationError, match="Only full slices"):
         compiler.frontend(replace(request, application=_cropped_slice))
+
+    with pytest.raises(LoweringError, match="Too many indices"):
+        compiler.frontend(replace(request, application=_too_many_indices))
 
 
 def _pointer_assignment(x, out):
