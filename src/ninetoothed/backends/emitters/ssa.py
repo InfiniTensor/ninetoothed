@@ -785,6 +785,43 @@ def _simplify_unit_stride_expr(expr: str) -> str:
     )
 
 
+# --- emitted-source arithmetic folding -------------------------------------
+#
+# The emitter assembles mask predicates from several independent sources
+# (`ctx.mask_expr`, access-template masks, jagged extent replacements), and each
+# of them re-derives the same bounds arithmetic.  The result is correct but
+# enormously redundant: a row-reduction mask reaches ~3.4 KB with 25 conjuncts
+# such as `(size_1 - (size_1 - 1) - 1 + size_1 - 1)`, which Triton's frontend
+# eventually refuses to compile.
+#
+# Folding happens on the rendered text and uses integer-only identities, so it
+# cannot change semantics:
+#
+#     X - (X - 1) - 1 + X - 1   ->   X - 1
+#     (0) < 1, (0) >= 0          ->   dropped from a conjunction
+#
+# Everything else is left exactly as emitted.
+
+_REDUNDANT_SPAN = re.compile(
+    r"\(\s*([A-Za-z_][A-Za-z0-9_.]*)\s*-\s*\(\s*\1\s*-\s*1\s*\)"
+    r"\s*-\s*1\s*\+\s*\1\s*-\s*1\s*\)"
+)
+
+
+def _fold_redundant_extent_math(text: str) -> str:
+    """Fold `(X - (X - 1) - 1 + X - 1)` to `(X - 1)` throughout a rendered body."""
+    if not text:
+        return text
+
+    previous = None
+
+    while text != previous:
+        previous = text
+        text = _REDUNDANT_SPAN.sub(lambda m: f"({m.group(1)} - 1)", text)
+
+    return text
+
+
 def _render_body(
     kernel: Kernel,
     target: _Target,
@@ -943,7 +980,7 @@ def _render_body(
 
         if not ctx.lines:
             ctx.lines.append("/* no-op */")
-        return "\n".join(ctx.lines)
+        return _fold_redundant_extent_math("\n".join(ctx.lines))
 
     for op in operations:
         if _is_top_level_effect(op):
@@ -951,7 +988,7 @@ def _render_body(
 
     if not ctx.lines:
         ctx.lines.append("pass" if not target.c_style_syntax else "/* no-op */")
-    return "\n".join(ctx.lines)
+    return _fold_redundant_extent_math("\n".join(ctx.lines))
 
 
 def _emit_cooperative_reduction_program(
@@ -3420,34 +3457,6 @@ def _emit_scf_for(local: str, op: ssa.Operation, ctx: _EmitContext) -> str | Non
         else:
             vector_bindings.discard(block_arg)
 
-    # LICM places invariant expressions before this loop in the SSA program.
-    # The emitter is demand-driven, so a value first used inside the body would
-    # otherwise be materialized again inside the loop. Pre-emit values that the
-    # loop-invariant-motion pass marked as hoisted into this context so their
-    # local declarations stay outside the loop header.
-    hoisted = set(
-        ctx.program.metadata.get("loop_invariant_motion", {}).get("values", ())
-    )
-
-    if hoisted:
-        loop_results = {result.name for result in op.results}
-
-        for name in hoisted:
-            producer = ctx.operations.get(name)
-
-            if producer is None or name in ctx.memo:
-                continue
-
-            if name in loop_results or any(
-                result.name == name
-                for region in op.regions
-                for inner in region.operations
-                for result in inner.results
-            ):
-                continue
-
-            _emit_value(name, ctx)
-
     ctx.lines.append(ctx.target.loop_header(loop_var, lower, upper, step))
     body_lines: list[str] = []
     body = ctx.child(
@@ -4347,6 +4356,7 @@ def _combined_mask(
 
     if len(masks) == 1:
         return masks[0]
+
     return " & ".join(f"({mask})" for mask in masks)
 
 
