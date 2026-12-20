@@ -16,6 +16,7 @@ The pass registry is the public control point for default pipelines, custom
 pipelines, and deterministic target schedule selection.
 """
 
+from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Mapping
@@ -23,6 +24,7 @@ from typing import Any, Mapping
 from ninetoothed.backends.core import Target, normalize_target
 from ninetoothed.compiler.canonicalize import canonicalize_dtype_expressions
 from ninetoothed.compiler.cse import eliminate_common_subexpressions
+from ninetoothed.compiler.effects import operation_value_references, walk_operations
 from ninetoothed.compiler.layout import LayoutTransfer, analyze_layout_transfer
 from ninetoothed.compiler.reduction_geometry import prove_unit_parallel_reductions
 from ninetoothed.compiler.reductions import analyze_reductions
@@ -247,20 +249,29 @@ class Pipeline:
 
         selected = {pass_.name for pass_ in self.passes}
 
-        for name in (
-            "ssa.cse",
-            "ssa.unroll_static_elementwise",
-            "ssa.plan_materialization",
+        for name, key in (
+            (CommonSubexpressionElimination.name, "cse"),
+            (UnrollStaticElementwiseLoops.name, "static_unroll"),
+            (PlanMaterialization.name, "materialization"),
         ):
-            if name not in context.pass_options:
-                continue
-
-            enabled = _reuse_pass_enabled(context, name)
+            enabled = name in context.pass_options and _reuse_pass_enabled(
+                context, name
+            )
 
             if enabled and name not in selected:
                 raise ValueError(
                     f"Explicitly enabled SSA pass `{name}` is missing from the pipeline."
                 )
+
+            if name not in selected and (
+                key in program.metadata or key in program.plans
+            ):
+                program = _with_metadata(program, **{key: {"enabled": False}})
+
+                if key in program.plans:
+                    plans = dict(program.plans)
+                    del plans[key]
+                    program = replace(program, plans=plans)
 
         current = ssa.verify_program(retain_bound_plan(program))
         current = _with_metadata(current, pipeline_selection=self._pipeline_metadata())
@@ -655,7 +666,7 @@ class DecomposeLinalg(Pass):
         # Accumulator precision is part of dot semantics, independent of tensorization.
         dot_dtypes = _linalg_input_dtypes(program)
 
-        if dot_dtypes and all(dtype in {"float16", "bfloat16"} for dtype in dot_dtypes):
+        if any(dtype in {"float16", "bfloat16"} for dtype in dot_dtypes):
             optimization["preserve_linalg"] = True
             program = _with_metadata(program, optimization=optimization)
 
@@ -668,8 +679,16 @@ class DecomposeLinalg(Pass):
             )
 
         value_types = _program_value_types(program)
+        uses = Counter(value.name for value in program.outputs)
+        uses.update(
+            name
+            for block in program.blocks
+            for op in walk_operations(block.operations)
+            for name in operation_value_references(op)
+        )
         blocks = tuple(
-            _decompose_linalg_block(block, value_types) for block in program.blocks
+            _decompose_linalg_block(block, value_types, uses)
+            for block in program.blocks
         )
 
         return _replace_program(
@@ -1534,6 +1553,7 @@ def _map_operation(operation: ssa.Operation, fn) -> ssa.Operation:
 def _decompose_linalg_block(
     block: ssa.Block,
     parent_value_types: Mapping[str, ssa.Type],
+    uses: Counter,
 ) -> ssa.Block:
     value_types = dict(parent_value_types)
     value_types.update({arg.name: arg.type for arg in block.args})
@@ -1545,59 +1565,34 @@ def _decompose_linalg_block(
         value.name for operation in block.operations for value in operation.results
     } | {arg.name for arg in block.args}
     temp_index = _next_temp_index(existing_names)
-    transposes = {
-        operation.results[0].name: operation
-        for operation in block.operations
-        if operation.opcode == "linalg.transpose"
-        and len(operation.operands) == 1
-        and len(operation.results) == 1
-        and not operation.regions
+    # Folding into a store removes the producer, so it must be the only use.
+    stored = {
+        op.operands[0]
+        for op in block.operations
+        if op.opcode == "mem.store" and uses[op.operands[0]] == 1
     }
-    consumed_transposes = {
-        operation.operands[0]
-        for operation in block.operations
-        if operation.opcode == "mem.store"
-        and operation.operands
-        and operation.operands[0] in transposes
-    }
-    matmuls = {
-        operation.results[0].name: operation
-        for operation in block.operations
-        if operation.opcode in {"linalg.matmul", "linalg.dot"}
-        and len(operation.operands) == 2
-        and len(operation.results) == 1
-        and not operation.regions
-    }
-    consumed_matmuls = {
-        operation.operands[0]
-        for operation in block.operations
-        if operation.opcode == "mem.store"
-        and operation.operands
-        and operation.operands[0] in matmuls
+    producers = {
+        op.results[0].name: op
+        for op in block.operations
+        if op.opcode in {"linalg.transpose", "linalg.matmul", "linalg.dot"}
+        and len(op.results) == 1
+        and not op.regions
+        and op.results[0].name in stored
     }
     operations: list[ssa.Operation] = []
 
     for operation in block.operations:
-        if (
-            operation.opcode == "linalg.transpose"
-            and operation.results
-            and operation.results[0].name in consumed_transposes
-        ):
+        if operation.results and operation.results[0].name in producers:
             continue
 
-        if (
-            operation.opcode in {"linalg.matmul", "linalg.dot"}
-            and operation.results
-            and operation.results[0].name in consumed_matmuls
-        ):
-            continue
+        producer = (
+            producers.get(operation.operands[0])
+            if operation.opcode == "mem.store"
+            else None
+        )
 
-        if (
-            operation.opcode == "mem.store"
-            and operation.operands
-            and operation.operands[0] in transposes
-        ):
-            transpose = transposes[operation.operands[0]]
+        if producer is not None and producer.opcode == "linalg.transpose":
+            transpose = producer
             source = transpose.operands[0]
             output = operation.operands[1]
             col, temp_index = _fresh_value(
@@ -1647,15 +1642,10 @@ def _decompose_linalg_block(
             )
             continue
 
-        if (
-            operation.opcode == "mem.store"
-            and operation.operands
-            and operation.operands[0] in matmuls
-        ):
-            matmul = matmuls[operation.operands[0]]
+        if producer is not None:
             operations.extend(
                 _decompose_matmul_store(
-                    matmul,
+                    producer,
                     operation,
                     value_types,
                     existing_names,
@@ -1666,7 +1656,8 @@ def _decompose_linalg_block(
             continue
 
         regions = tuple(
-            _decompose_linalg_block(region, value_types) for region in operation.regions
+            _decompose_linalg_block(region, value_types, uses)
+            for region in operation.regions
         )
         operations.append(
             ssa.Operation(
@@ -1691,7 +1682,7 @@ def _decompose_matmul_store(
     output = store.operands[1]
     m, n, k = _infer_matmul_symbols(matmul, lhs, rhs, output, value_types)
     output_type = value_types.get(output, matmul.results[0].type)
-    scalar_type = _scalar_type(output_type)
+    scalar_type = _scalar_type(matmul.results[0].type)
 
     row, temp_index = _fresh_value(existing_names, temp_index, ssa.Type(kind="index"))
     col, temp_index = _fresh_value(existing_names, temp_index, ssa.Type(kind="index"))

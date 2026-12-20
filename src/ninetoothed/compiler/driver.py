@@ -26,6 +26,7 @@ from ninetoothed.targets import (
     target_backend_options,
 )
 
+from .effects import walk_operations
 from .specialization import (
     scheduled_meta_defaults,
     specialize_module,
@@ -509,7 +510,7 @@ def _tensor_access_modes(program: ssa.Program) -> dict[str, str]:
     operations = tuple(
         operation
         for block in program.blocks
-        for operation in _walk_ssa_operations(block.operations)
+        for operation in walk_operations(block.operations)
     )
     producers = {
         result.name: operation
@@ -575,7 +576,7 @@ def _tensor_access_modes(program: ssa.Program) -> dict[str, str]:
         nested_yields = (
             operand
             for region in producer.regions
-            for operation in _walk_ssa_operations(region.operations)
+            for operation in walk_operations(region.operations)
             if operation.opcode == "scf.yield"
             for operand in operation.operands
         )
@@ -637,14 +638,6 @@ def _tensor_access_modes(program: ssa.Program) -> dict[str, str]:
         for name in tensor_names
         if name in reads or name in writes
     }
-
-
-def _walk_ssa_operations(operations):
-    for operation in operations:
-        yield operation
-
-        for region in operation.regions:
-            yield from _walk_ssa_operations(region.operations)
 
 
 def _launch_plan(

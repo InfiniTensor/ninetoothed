@@ -2,7 +2,10 @@
 
 from dataclasses import replace
 
-from ninetoothed.compiler.effects import is_pointwise_expression
+from ninetoothed.compiler.effects import (
+    identity_sensitive_values,
+    is_pointwise_expression,
+)
 from ninetoothed.compiler.ssa_values import rewrite_references as rewrite
 from ninetoothed.compiler.ssa_values import rewrite_value
 from ninetoothed.ir import ssa
@@ -15,6 +18,7 @@ def unroll_static_elementwise_loops(program, *, max_iterations=8, max_operations
     Memory, reductions, indexing, dot operations and nested regions are excluded.
     Bound inserted operations and each loop's expanded expression cost.
     """
+    protected = identity_sensitive_values(program)
     names = {value.name for value in (*program.inputs, *program.outputs)}
 
     def inventory(block):
@@ -56,6 +60,7 @@ def unroll_static_elementwise_loops(program, *, max_iterations=8, max_operations
             operation.opcode != "scf.for"
             or len(operation.regions) != 1
             or len(operation.operands) < 3
+            or any(result.name in protected for result in operation.results)
         ):
             return None
 
@@ -272,7 +277,5 @@ def unroll_static_elementwise_loops(program, *, max_iterations=8, max_operations
     return replace(
         program,
         blocks=tuple(blocks),
-        outputs=tuple(
-            rewrite_value(value, aliases, rename=True) for value in program.outputs
-        ),
+        outputs=tuple(rewrite_value(value, aliases) for value in program.outputs),
     ), tuple(expanded)

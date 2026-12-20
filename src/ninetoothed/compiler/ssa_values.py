@@ -32,13 +32,9 @@ def rewrite_references(value, bindings):
     return value
 
 
-def rewrite_value(value, bindings, *, rename=False):
+def rewrite_value(value, bindings):
     """Keep definitions' identities while updating their complete type."""
-    return replace(
-        value,
-        name=rewrite_references(value.name, bindings) if rename else value.name,
-        type=rewrite_references(value.type, bindings),
-    )
+    return replace(value, type=rewrite_references(value.type, bindings))
 
 
 def structural_key(value):

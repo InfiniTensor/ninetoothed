@@ -179,6 +179,8 @@ def plan_materialization(
 
     if any(
         op.regions
+        # Re-scheduling a reduction in isolation can change its summation order.
+        or op.opcode.startswith("reduce.")
         or (
             op is not store
             and not pure_expression(op)
@@ -246,49 +248,39 @@ def plan_materialization(
         )
 
     dot_values = {op.results[0].name for op in dots}
-    reduction_values = {
-        name for name, op in defs.items() if op.opcode.startswith("reduce.")
-    }
-    wanted = set()
+    consumers = Counter()
 
     for dot in dots:
-        for operand in dot.operands:
-            dependency = ancestors(operand)
+        # A left-hand value is reused across columns, a right-hand one across rows.
+        rows, columns = map(int, dot.results[0].type.shape)
 
-            if dependency & dot_values:
-                wanted.update(
-                    name for name in dependency & dot_values if uses[name] > 1
-                )
+        for operand, repeats in zip(dot.operands, (columns, rows)):
+            for value in ancestors(operand) & dot_values:
+                if uses[value] > 1:
+                    consumers[value] += repeats
 
-                if dependency & reduction_values and _static_matrix(types[operand]):
-                    wanted.add(operand)
-
-    if not wanted:
+    if not consumers:
         return None
 
     saved_work = 0
 
-    for value in wanted & dot_values:
-        producer = defs[value]
-        extent = types[producer.operands[0]].shape[-1]
+    for value, repeats in consumers.items():
+        extent = types[defs[value].operands[0]].shape[-1]
 
         try:
             work = math.prod(map(int, types[value].shape)) * int(extent)
-            consumers = sum(
-                int(dot.results[0].type.shape[-1])
-                for dot in dots
-                if value in set().union(*(ancestors(name) for name in dot.operands))
-            )
         except (TypeError, ValueError):
             return None
 
-        saved_work += work * max(0, consumers - 1)
+        saved_work += work * (repeats - 1)
 
     if saved_work < min_saved_work:
         return None
 
     ordered = [
-        op.results[0].name for op in ops if op.results and op.results[0].name in wanted
+        op.results[0].name
+        for op in ops
+        if op.results and op.results[0].name in consumers
     ]
     used_names = (
         set(inputs)

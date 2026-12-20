@@ -33,7 +33,7 @@ def _arrangement(*tensors):
 
 
 def _application(a, b, c, out):
-    out = ((a @ b) + (a @ b)) @ c  # noqa: F841
+    out = ((a @ b - c) + (a @ b - b)) @ c  # noqa: F841
 
 
 def _row_arrangement(x, out):
@@ -87,8 +87,18 @@ def test_cse_preserves_types_effects_and_signed_zero():
     )
     typed, bindings = eliminate_common_subexpressions(typed)
     assert typed.outputs[0].type.attrs["dtype_ref"] == dict(bindings)[second]
-    program = _program("def app(x, out):\n    out = x + 1.0\n    out = x + 1.0\n")
+    program = _program(
+        "def app(x, out):\n"
+        "    a = ntl.zeros(x.shape, dtype=x.dtype)\n"
+        "    b = ntl.zeros(x.shape, dtype=x.dtype)\n"
+        "    ntl.fill(a, 1)\n"
+        "    ntl.fill(b, 2)\n"
+        "    out = a + b\n"
+        "    out = a + b\n"
+    )
     reduced, _ = eliminate_common_subexpressions(program)
+    ssa.verify_program(reduced)
+    assert reduced.outputs == program.outputs
     assert (
         len([op for op in reduced.blocks[0].operations if op.opcode == "arith.add"])
         == 2
@@ -371,18 +381,23 @@ def test_cuda_reuse_pipeline_numerics_stream_and_aot(tmp_path):
         pytest.skip("CUDA device required")
 
     for dtype in (torch.float32, torch.float16):
-        host = [torch.randn(32, 32, dtype=dtype) / 32 for _ in range(3)]
-        first = (host[0].float() @ host[1].float()).to(dtype)
-        expected = ((first + first).float() @ host[2].float()).to(dtype)
+        if dtype == torch.float16:
+            # The first dot contains 1 + 2**-12, lost if stored in half.
+            host = [torch.eye(32, dtype=dtype) for _ in range(3)]
+            host[0][0, 1] = host[1][1, 0] = 1 / 64
+        else:
+            host = [torch.randn(32, 32, dtype=dtype) / 32 for _ in range(3)]
+
+        a, b, c = (value.float() for value in host)
+        first = a @ b
+        expected = (((first - c) + (first - b)) @ c).to(dtype)
         arguments = [value.cuda() for value in host]
         output = torch.empty_like(arguments[0])
         compilation = DEFAULT_COMPILER.compile(
             CompileRequest(
                 arrangement=_arrangement,
                 application=_application,
-                tensors=tuple(
-                    nt.Tensor(shape=(32, 32), dtype=str(dtype)) for _ in range(4)
-                ),
+                tensors=(nt.Tensor(shape=(32, 32), dtype=str(dtype)),) * 4,
                 backend="cuda",
                 max_num_configs=1,
             )

@@ -74,6 +74,25 @@ def pure_expression(operation):
     )
 
 
+def walk_operations(operations):
+    for operation in operations:
+        yield operation
+
+        for region in operation.regions:
+            yield from walk_operations(region.operations)
+
+
+def identity_sensitive_values(program):
+    # A later write can distinguish otherwise identical producers.
+    protected = {value.name for value in program.outputs}
+
+    for block in program.blocks:
+        for op in walk_operations(block.operations):
+            if op.opcode in {"mem.store", "mem.data_ptr"}:
+                protected.add(op.operands[-1])
+    return protected
+
+
 def operation_value_references(operation):
     """List explicit SSA uses, including value-bearing operation attributes."""
     result = list(operation.operands)

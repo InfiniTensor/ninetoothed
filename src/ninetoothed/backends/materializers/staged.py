@@ -6,7 +6,7 @@ from pathlib import Path
 
 from ninetoothed.backends import emit
 from ninetoothed.compiler.cache import compilation_cache_key, write_source
-from ninetoothed.compiler.driver import Compilation
+from ninetoothed.compiler.driver import Compilation, _derived_binding
 from ninetoothed.compiler.layout_runtime import memory_spans_overlap
 from ninetoothed.compiler.materialization import dense_scratch_spec
 from ninetoothed.ir import IndexExpr, LaunchABI, LaunchBinding, LaunchPlan, ir_to_dict
@@ -124,19 +124,12 @@ def stage_compilations(compilation):
         ]
 
         for name in artifact.metadata["shape_params"]:
-            if name in original_bindings:
-                bindings.append(original_bindings[name])
-                continue
+            # Shared shape symbols can have a different owner in each stage.
+            derived = _derived_binding(name, specs, {})
+            original = original_bindings.get(name)
 
-            derived = next(
-                (
-                    LaunchBinding(name=name, kind="stride", source=spec.name, dim=dim)
-                    for spec in specs
-                    for dim, stride in enumerate(spec.attrs.get("source_strides", ()))
-                    if str(stride) == name
-                ),
-                None,
-            )
+            if derived is None and original is not None and original.kind == "meta":
+                derived = original
 
             if derived is None:
                 raise ValueError(
@@ -235,7 +228,7 @@ def materialize_staged(compilation, *, stage_materializer, output_dir=None):
         value.name for stage in plan.stages for value in stage.program.inputs
     } - outputs
     public = compilation.launch_abi.public_args
-    device_argument = next(name for name in public if name in reads)
+    (device_argument,) = compilation.launch_abi.outputs
     artifact = replace(
         compilation.artifact,
         metadata={

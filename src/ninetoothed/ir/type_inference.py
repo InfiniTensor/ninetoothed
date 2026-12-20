@@ -418,13 +418,11 @@ def _matmul_type(lhs: ssa.Type, rhs: ssa.Type, *, strict: bool = True) -> ssa.Ty
 
 
 def _dot_accumulator_dtype(dtype: str | None) -> str | None:
-    normalized = (dtype or "").lower()
+    normalized = normalize_dtype((dtype or "").lower())
 
     if normalized in {
         "float16",
-        "fp16",
         "bfloat16",
-        "bf16",
         "float8_e4m3fn",
         "float8_e5m2",
     }:
