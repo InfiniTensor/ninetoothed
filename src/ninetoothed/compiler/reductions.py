@@ -359,6 +359,10 @@ def _consumer_contract(
         )
     ]
     seen = set()
+    # Symbolic dimension equalities discovered while walking consumers.  Each
+    # entry is a tuple of (stored_dim, target_dim) name pairs that must hold at
+    # runtime; the backend turns them into a launch-time assertion.
+    store_shape_constraints = []
 
     while pending:
         value, broadcast_ready = pending.pop()
@@ -384,22 +388,60 @@ def _consumer_contract(
                     else None
                 )
 
-                if (
-                    stored_type is not None
-                    and target_shape is not None
-                    and tuple(str(dim) for dim in stored_type.shape)
-                    != tuple(str(dim) for dim in target_shape)
-                    and not (
+                if stored_type is not None and target_shape is not None:
+                    stored_dims = tuple(str(dim) for dim in stored_type.shape)
+                    target_dims = tuple(str(dim) for dim in target_shape)
+
+                    if stored_dims != target_dims and not (
                         allow_single_row_broadcast
                         and all(
                             str(size) == "1"
                             for size in (*stored_type.shape, *target_shape)
                         )
-                    )
-                ):
-                    return False, (
-                        "store target does not match the reduction value domain"
-                    )
+                    ):
+                        # Two independent tensor operands carry independent shape
+                        # symbols even when the extents are equal by construction
+                        # (`x.size(1)` of the input vs `out.size(1)` of a
+                        # same-width output).  Rejecting on the *name* mismatch is
+                        # what forced softmax/log_softmax into the scalar
+                        # fallback, whose serial loop Triton 3.1 cannot compile at
+                        # all.  Accept when every differing pair is symbolic on
+                        # both sides -- no static constant conflicts -- and record
+                        # the equality so the backend can verify it at launch.
+                        if len(stored_dims) != len(target_dims):
+                            return False, (
+                                "store target rank does not match the reduction "
+                                "value domain"
+                            )
+
+                        symbolic_pairs = []
+                        conflict = None
+
+                        for stored_dim, target_dim in zip(
+                            stored_type.shape, target_shape
+                        ):
+                            if str(stored_dim) == str(target_dim):
+                                continue
+
+                            if (
+                                _static_integer_expression(stored_dim) is not None
+                                or _static_integer_expression(target_dim) is not None
+                            ):
+                                conflict = (
+                                    "store target has a static extent that "
+                                    "conflicts with the reduction value domain"
+                                )
+                                break
+
+                            symbolic_pairs.append((str(stored_dim), str(target_dim)))
+
+                        if conflict is not None:
+                            return False, conflict
+
+                        if symbolic_pairs:
+                            store_shape_constraints.append(tuple(symbolic_pairs))
+
+                continue
 
                 continue
 
