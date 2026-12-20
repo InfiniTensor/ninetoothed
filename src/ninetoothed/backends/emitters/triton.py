@@ -247,6 +247,9 @@ class TritonTarget(EmitterTarget):
         if name in {"exp", "exp2"}:
             return f"tl.{name}(_nt_exp_input({args[0]}))"
 
+        if name in {"pow", "libdevice.pow"}:
+            args = tuple(f"_nt_exp_input({arg})" for arg in args)
+
         functions = {
             "transpose": "tl.trans",
             "abs": "tl.abs",

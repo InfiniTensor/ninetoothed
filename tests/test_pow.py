@@ -42,3 +42,15 @@ def test(size, dtype, device):
     expected = torch.pow(input, exponent)
 
     assert torch.allclose(output, expected, equal_nan=True)
+
+
+@pytest.mark.parametrize("device", get_available_devices())
+def test_half_base_with_float_exponent(device):
+    @ninetoothed.jit(backend="triton")
+    def kernel(x: Tensor(1).tile((32,)), out: Tensor(1).tile((32,))):
+        out = x.pow(1.5)  # noqa: F841
+
+    x = torch.linspace(0.125, 4, 257, dtype=torch.float16, device=device)
+    out = torch.empty_like(x, dtype=torch.float32)
+    kernel(x, out)
+    torch.testing.assert_close(out, x.float().pow(1.5))
