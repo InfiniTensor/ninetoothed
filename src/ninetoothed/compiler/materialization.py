@@ -233,36 +233,46 @@ def plan_materialization(
     if len(dots) < 2 or any(not _static_matrix(op.results[0].type) for op in dots):
         return None
 
-    uses = Counter(name for op in ops for name in operation_value_references(op))
-
-    @cache
-    def ancestors(name):
-        op = defs.get(name)
-
-        return (
-            frozenset()
-            if op is None
-            else frozenset((name,)).union(
-                *(ancestors(operand) for operand in operation_value_references(op))
-            )
-        )
+    uses = Counter((store.operands[0],))
+    for op in reversed(ops[:-1]):
+        if uses[op.results[0].name]:
+            uses.update(operation_value_references(op))
 
     dot_values = {op.results[0].name for op in dots}
+
+    @cache
+    def producers(name):
+        # Account for reuse at the nearest dot boundary only. An intervening
+        # materialized product does not repeat its own inputs downstream.
+        if name in dot_values:
+            return frozenset((name,))
+
+        op = defs.get(name)
+
+        if op is None:
+            return frozenset()
+
+        return frozenset().union(
+            *(producers(operand) for operand in operation_value_references(op))
+        )
+
     consumers = Counter()
 
     for dot in dots:
+        if not uses[dot.results[0].name]:
+            continue
+
         # A left-hand value is reused across columns, a right-hand one across rows.
         rows, columns = map(int, dot.results[0].type.shape)
 
         for operand, repeats in zip(dot.operands, (columns, rows)):
-            for value in ancestors(operand) & dot_values:
+            for value in producers(operand):
                 if uses[value] > 1:
                     consumers[value] += repeats
 
-    if not consumers:
-        return None
-
-    saved_work = 0
+    # Each cut adds its own launch and scratch buffer. A profitable producer
+    # must not pay for unrelated cuts in the same graph.
+    savings = {}
 
     for value, repeats in consumers.items():
         extent = types[defs[value].operands[0]].shape[-1]
@@ -272,16 +282,14 @@ def plan_materialization(
         except (TypeError, ValueError):
             return None
 
-        saved_work += work * (repeats - 1)
+        saved = work * (repeats - 1)
+        if saved >= min_saved_work:
+            savings[value] = saved
 
-    if saved_work < min_saved_work:
+    if not savings:
         return None
 
-    ordered = [
-        op.results[0].name
-        for op in ops
-        if op.results and op.results[0].name in consumers
-    ]
+    ordered = [op.results[0].name for op in dots if op.results[0].name in savings]
     used_names = (
         set(inputs)
         | set(defs)
@@ -421,7 +429,7 @@ def plan_materialization(
     stages.append(stage(store.operands[0], None))
 
     return MaterializationPlan(
-        tuple(stages), tuple(scratch), snapshot, snapshot, saved_work
+        tuple(stages), tuple(scratch), snapshot, snapshot, sum(savings.values())
     )
 
 

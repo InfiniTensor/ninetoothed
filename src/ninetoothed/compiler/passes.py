@@ -416,7 +416,8 @@ class PlanMaterialization(Pass):
 
         from ninetoothed.compiler.materialization import plan_materialization
 
-        minimum = 0 if options.get("enabled") is True else 1 << 19
+        # Require substantial avoided multiply-adds per extra CUDA launch.
+        minimum = 0 if options.get("enabled") is True else 1 << 23
         plan = (
             plan_materialization(program, min_saved_work=minimum) if enabled else None
         )

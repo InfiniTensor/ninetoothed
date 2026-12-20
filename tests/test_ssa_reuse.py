@@ -52,7 +52,7 @@ def _normalize_row(x, out):
     out = x / ntl.sqrt(ntl.sum(x * x, axis=1)[:, None] / x.shape[-1] + 1e-5)  # noqa: F841
 
 
-def _compilation(size=32, **options):
+def _compilation(size=64, **options):
     return DEFAULT_COMPILER.compile(
         CompileRequest(
             arrangement=_arrangement,
@@ -203,6 +203,16 @@ def test_materialization_snapshots_stage_abi_and_aot_contract():
     for stage in plan.stages:
         ssa.verify_program(stage.program)
 
+    pair = _program(
+        "def app(a, b, c, out):\n    p = a @ b\n    q = b @ c\n"
+        "    out = (p + p) @ (q + q) + (p + p) @ c\n",
+        ("a", "b", "c", "out"),
+    )
+    # Only p feeds two products and clears the single-consumer threshold.
+    partial = plan_materialization(pair, min_saved_work=plan.estimated_saved_work + 1)
+    assert partial is not None and len(partial.scratch) == 1
+    assert partial.scratch[0].value == pair.blocks[0].operations[0].results[0].name
+
     stale = replace(
         program,
         plans={"materialization": plan, "unrelated": "kept"},
@@ -240,7 +250,7 @@ def test_materialization_snapshots_stage_abi_and_aot_contract():
         retain_bound_plan(zero)
 
     compilation = _compilation()
-    assert not _compilation(size=8).artifact.execution_plans.get("materialization")
+    assert not _compilation(size=32).artifact.execution_plans.get("materialization")
     plan, stages = stage_compilations(compilation)
     assert len(stages) == 2
     assert all(
@@ -251,7 +261,7 @@ def test_materialization_snapshots_stage_abi_and_aot_contract():
         "materialization"
     )
     explicit = _compilation(
-        pass_options={"ssa.plan_materialization": {"enabled": True}}
+        size=32, pass_options={"ssa.plan_materialization": {"enabled": True}}
     )
 
     with pytest.raises(ValueError, match="JIT only"):
@@ -383,10 +393,10 @@ def test_cuda_reuse_pipeline_numerics_stream_and_aot(tmp_path):
     for dtype in (torch.float32, torch.float16):
         if dtype == torch.float16:
             # The first dot contains 1 + 2**-12, lost if stored in half.
-            host = [torch.eye(32, dtype=dtype) for _ in range(3)]
+            host = [torch.eye(64, dtype=dtype) for _ in range(3)]
             host[0][0, 1] = host[1][1, 0] = 1 / 64
         else:
-            host = [torch.randn(32, 32, dtype=dtype) / 32 for _ in range(3)]
+            host = [torch.randn(64, 64, dtype=dtype) / 64 for _ in range(3)]
 
         a, b, c = (value.float() for value in host)
         first = a @ b
@@ -397,16 +407,16 @@ def test_cuda_reuse_pipeline_numerics_stream_and_aot(tmp_path):
             CompileRequest(
                 arrangement=_arrangement,
                 application=_application,
-                tensors=(nt.Tensor(shape=(32, 32), dtype=str(dtype)),) * 4,
+                tensors=(nt.Tensor(shape=output.shape, dtype=str(dtype)),) * 4,
                 backend="cuda",
                 max_num_configs=1,
             )
         )
         handle = DEFAULT_COMPILER.materialize(compilation)
         assert len(handle.stage_artifacts) == 2
-        storage = torch.empty(32 * 32 + 1, device="cuda", dtype=dtype)
-        aliased_input = torch.from_dlpack(storage[:-1]).view(32, 32)
-        aliased_output = torch.from_dlpack(storage[1:]).view(32, 32)
+        storage = torch.empty(output.numel() + 1, device="cuda", dtype=dtype)
+        aliased_input = torch.from_dlpack(storage[:-1]).view_as(output)
+        aliased_output = torch.from_dlpack(storage[1:]).view_as(output)
         assert (
             aliased_input.untyped_storage().data_ptr()
             != aliased_output.untyped_storage().data_ptr()
