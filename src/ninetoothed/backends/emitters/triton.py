@@ -76,6 +76,10 @@ class TritonTarget(EmitterTarget):
     def value_dtype(self, value: str) -> str:
         return f"(_nt_cast_like(tl.full((), 1, tl.int32), {value})).dtype"
 
+    def dtype_equal(self, lhs: str, rhs: str) -> str:
+        # Triton 3.3 expects constexpr operands for boolean operations on dtypes.
+        return f"tl.constexpr({super().dtype_equal(lhs, rhs)})"
+
     def vector_element(self, value: str, index: str) -> str:
         return f"_nt_vector_element({value}, {index})"
 
@@ -244,8 +248,8 @@ class TritonTarget(EmitterTarget):
         if name == "expm1":
             return f"({self.call('exp', args)} - 1.0)"
 
-        if name in {"exp", "exp2"}:
-            return f"tl.{name}(_nt_exp_input({args[0]}))"
+        if name in {"exp", "exp2", "pow", "libdevice.pow"}:
+            args = tuple(f"_nt_exp_input({arg})" for arg in args)
 
         functions = {
             "transpose": "tl.trans",
@@ -720,7 +724,7 @@ import triton.language as tl
 from math import floor
 from triton.language.extra import libdevice
 {_RUNTIME_REDUCTION_IDENTITY if "_nt_reduction_identity(" in body else ""}
-{_CAST_LIKE if "_nt_cast_like(" in body or "_nt_exp_input(" in body else ""}
+{_CAST_LIKE if "_nt_cast_like(" in body else ""}
 {_EXP_INPUT if "_nt_exp_input(" in body else ""}
 {_VECTOR_ELEMENT if "_nt_vector_element(" in body else ""}
 
@@ -778,8 +782,10 @@ _EXP_INPUT = """
 
 @triton.jit
 def _nt_exp_input(value):
-    tensor_value = _nt_cast_like(value, value)
-    if tensor_value.dtype == tl.float16 or tensor_value.dtype == tl.bfloat16:
+    # A local assignment materializes inline scalars as Triton tensors.
+    tensor_value = value
+    dtype: tl.constexpr = tensor_value.dtype
+    if dtype == tl.float16 or dtype == tl.bfloat16:
         return tensor_value.to(tl.float32)
     else:
         return tensor_value
