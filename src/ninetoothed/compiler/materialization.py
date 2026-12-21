@@ -5,7 +5,11 @@ from collections import Counter
 from dataclasses import dataclass, replace
 from functools import cache
 
-from ninetoothed.compiler.effects import operation_value_references, pure_expression
+from ninetoothed.compiler.effects import (
+    is_pointwise_expression,
+    operation_value_references,
+    pure_expression,
+)
 from ninetoothed.compiler.ssa_values import (
     program_structure,
     rewrite_references,
@@ -177,13 +181,12 @@ def plan_materialization(
     if set(store.attrs) - {"target", "target_shape"}:
         return None
 
+    # A cut preserves values, not the producer's storage layout or reduction order.
     if any(
         op.regions
-        # Re-scheduling a reduction in isolation can change its summation order.
-        or op.opcode.startswith("reduce.")
         or (
             op is not store
-            and not pure_expression(op)
+            and not (is_pointwise_expression(op) and pure_expression(op))
             and op.opcode not in {"linalg.dot", "linalg.matmul", "linalg.transpose"}
         )
         for op in ops
@@ -200,8 +203,12 @@ def plan_materialization(
         **{name: op.results[0].type for name, op in defs.items()},
     }
 
+    # Scratch storage represents a single full tile without layout transforms.
     if any(
         not _static_matrix(value.type)
+        or value.type.attrs.get("custom_tiling")
+        or set(value.type.attrs.get("layout_operations", ())) - {"tile"}
+        or any(str(dim) != "1" for dim in value.type.attrs.get("view_shape", ()))
         or tuple(map(str, value.type.attrs.get("source_shape", value.type.shape)))
         != tuple(map(str, value.type.shape))
         or normalize_dtype(value.type.dtype) not in {"float16", "float32"}

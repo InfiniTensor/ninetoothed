@@ -52,10 +52,10 @@ def _normalize_row(x, out):
     out = x / ntl.sqrt(ntl.sum(x * x, axis=1)[:, None] / x.shape[-1] + 1e-5)  # noqa: F841
 
 
-def _compilation(size=64, **options):
+def _compilation(size=64, arrangement=_arrangement, **options):
     return DEFAULT_COMPILER.compile(
         CompileRequest(
-            arrangement=_arrangement,
+            arrangement=arrangement,
             application=_application,
             tensors=tuple(
                 nt.Tensor(shape=(size, size), dtype=nt.float32) for _ in range(4)
@@ -91,14 +91,15 @@ def test_cse_preserves_types_effects_and_signed_zero():
         "def app(x, out):\n"
         "    a = ntl.zeros(x.shape, dtype=x.dtype)\n"
         "    b = ntl.zeros(x.shape, dtype=x.dtype)\n"
-        "    ntl.fill(a, 1)\n"
-        "    ntl.fill(b, 2)\n"
+        "    ntl.fill(a[:, :], 1)\n"
+        "    ntl.fill(b[:, :], 2)\n"
         "    out = a + b\n"
         "    out = a + b\n"
     )
     reduced, _ = eliminate_common_subexpressions(program)
     ssa.verify_program(reduced)
     assert reduced.outputs == program.outputs
+    assert sum(op.opcode == "tensor.zeros" for op in reduced.blocks[0].operations) == 2
     assert (
         len([op for op in reduced.blocks[0].operations if op.opcode == "arith.add"])
         == 2
@@ -203,6 +204,12 @@ def test_materialization_snapshots_stage_abi_and_aot_contract():
     for stage in plan.stages:
         ssa.verify_program(stage.program)
 
+    layout_dependent = _program(
+        "def app(a, b, c, out):\n    p = a @ b\n    out = (p + p) @ c + p.stride(0)\n",
+        ("a", "b", "c", "out"),
+    )
+    assert plan_materialization(layout_dependent) is None
+
     pair = _program(
         "def app(a, b, c, out):\n    p = a @ b\n    q = b @ c\n"
         "    out = (p + p) @ (q + q) + (p + p) @ c\n",
@@ -251,6 +258,12 @@ def test_materialization_snapshots_stage_abi_and_aot_contract():
 
     compilation = _compilation()
     assert not _compilation(size=32).artifact.execution_plans.get("materialization")
+
+    def padded(*tensors):
+        return tuple(t.pad(((64, 0), (0, 0))).tile((64, 64)) for t in tensors)
+
+    multi_tile = _compilation(arrangement=padded)
+    assert not multi_tile.artifact.execution_plans.get("materialization")
     plan, stages = stage_compilations(compilation)
     assert len(stages) == 2
     assert all(

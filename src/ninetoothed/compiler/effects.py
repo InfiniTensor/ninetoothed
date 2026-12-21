@@ -85,11 +85,19 @@ def walk_operations(operations):
 def identity_sensitive_values(program):
     # A later write can distinguish otherwise identical producers.
     protected = {value.name for value in program.outputs}
+    views = []
 
     for block in program.blocks:
         for op in walk_operations(block.operations):
             if op.opcode in {"mem.store", "mem.data_ptr"}:
                 protected.add(op.operands[-1])
+            elif op.opcode in {"tensor.view", "tensor.extract", "linalg.transpose"}:
+                views.append((op.results[0].name, op.operands[0]))
+
+    # Walk uses before definitions so nested writable views protect their bases.
+    for view, base in reversed(views):
+        if view in protected:
+            protected.add(base)
     return protected
 
 
