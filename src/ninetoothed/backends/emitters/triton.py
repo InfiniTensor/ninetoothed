@@ -76,6 +76,10 @@ class TritonTarget(EmitterTarget):
     def value_dtype(self, value: str) -> str:
         return f"(_nt_cast_like(tl.full((), 1, tl.int32), {value})).dtype"
 
+    def dtype_equal(self, lhs: str, rhs: str) -> str:
+        # Triton 3.3 expects constexpr operands for boolean operations on dtypes.
+        return f"tl.constexpr({super().dtype_equal(lhs, rhs)})"
+
     def vector_element(self, value: str, index: str) -> str:
         return f"_nt_vector_element({value}, {index})"
 
@@ -780,7 +784,8 @@ _EXP_INPUT = """
 def _nt_exp_input(value):
     # A local assignment materializes inline scalars as Triton tensors.
     tensor_value = value
-    if tensor_value.dtype == tl.float16 or tensor_value.dtype == tl.bfloat16:
+    dtype: tl.constexpr = tensor_value.dtype
+    if dtype == tl.float16 or dtype == tl.bfloat16:
         return tensor_value.to(tl.float32)
     else:
         return tensor_value
