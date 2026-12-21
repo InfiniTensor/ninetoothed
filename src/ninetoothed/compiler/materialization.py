@@ -234,6 +234,7 @@ def plan_materialization(
         return None
 
     uses = Counter((store.operands[0],))
+
     for op in reversed(ops[:-1]):
         if uses[op.results[0].name]:
             uses.update(operation_value_references(op))
@@ -283,6 +284,7 @@ def plan_materialization(
             return None
 
         saved = work * (repeats - 1)
+
         if saved >= min_saved_work:
             savings[value] = saved
 
