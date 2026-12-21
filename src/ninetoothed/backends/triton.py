@@ -5,6 +5,7 @@ by operator family before emitting code; it delegates to the unified SSA
 emitter, whose dispatch unit is a single SSA operation.
 """
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Mapping
 
 from ninetoothed.backends.core import (
@@ -14,6 +15,7 @@ from ninetoothed.backends.core import (
     Target,
 )
 from ninetoothed.backends.emitters.triton import emit
+from ninetoothed.compiler.effects import is_pointwise_expression
 from ninetoothed.compiler.layout import LayoutTransfer
 from ninetoothed.compiler.passes import (
     Context,
@@ -24,6 +26,35 @@ from ninetoothed.ir import Kernel
 
 if TYPE_CHECKING:
     from ninetoothed.compiler.passes import Registry
+
+
+DEFAULT_ROW_VECTOR_WARPS = (4, 8, 1)
+CUDA_WARP_SIZE = 32
+
+
+def default_cuda_row_vector_extent(metadata, requested_warps):
+    """Return the extent of a CUDA row vector using the compiler's warp search."""
+    if requested_warps is not None or not metadata.get("program_mode", {}).get(
+        "vector"
+    ):
+        return None
+
+    profile = metadata["target"]["profile"]
+
+    if profile["name"] != "generic" and profile["accelerator_vendor"] != "nvidia":
+        return None
+
+    schedule = metadata["ssa_schedule"]
+
+    if schedule.get("num_warps") != DEFAULT_ROW_VECTOR_WARPS:
+        return None
+
+    reduction = schedule["reduction"]
+
+    if reduction["mode"] == "row-vector":
+        return reduction["extent"]
+
+    return None
 
 
 class TritonBackend(Backend):
@@ -46,6 +77,22 @@ class TritonBackend(Backend):
 class TritonOptimizeSchedule(OptimizeSchedule):
     name = "ssa.triton.optimize_schedule"
     supported_backends = (Target.TRITON,)
+
+    def run(self, program, context):
+        program = super().run(program, context)
+        schedule = dict(program.metadata["schedule"])
+        rows = independent_rows_per_program(program, schedule, context)
+
+        if rows == 1:
+            return program
+
+        schedule["rows_per_program"] = rows
+
+        if schedule.get("num_warps") == DEFAULT_ROW_VECTOR_WARPS:
+            schedule["num_warps"] = 4
+        return replace(
+            program, metadata=dict(program.metadata) | {"schedule": schedule}
+        )
 
     def lower_row_group(self, program, schedule, context):
         from ninetoothed.backends.triton_reductions import analyze_block_reductions
@@ -159,9 +206,85 @@ class TritonOptimizeSchedule(OptimizeSchedule):
             reduction = schedule.get("reduction", {})
 
             if reduction.get("mode") == "row-vector":
-                return {"schedule": {"num_warps": (4, 8, 1), "num_stages": 1}}
+                return {
+                    "schedule": {"num_warps": DEFAULT_ROW_VECTOR_WARPS, "num_stages": 1}
+                }
             return {"schedule": {"num_warps": 4}}
         return {"schedule": {"num_warps": 4}}
+
+
+def independent_rows_per_program(program, schedule, context):
+    """Pack narrow independent reductions, not whole-row outputs or effects."""
+    reduction = schedule.get("reduction", {})
+    extent = str(reduction.get("extent", ""))
+    profile = context.resolved_target.platform
+
+    if (
+        context.kernel_metadata.get("caller") != "torch"
+        or (profile.name != "generic" and profile.accelerator_vendor != "nvidia")
+        or schedule.get("row_group", {}).get("enabled")
+        or reduction.get("mode") != "row-vector"
+        or not extent.isdecimal()
+        or not 1 <= int(extent) <= 256
+        or len(reduction["reductions"]) != 1
+    ):
+        return 1
+
+    operations = program.blocks[0].operations
+    store = operations[-1]
+
+    if (
+        store.opcode != "mem.store"
+        or set(store.attrs) - {"target", "target_shape"}
+        or any(
+            not is_pointwise_expression(op)
+            and (
+                op.regions
+                or op.opcode
+                not in {
+                    "dtype.constant",
+                    "dtype.of",
+                    "index.offset",
+                    "shape.dim",
+                    "reduce.sum",
+                    "reduce.min",
+                    "reduce.max",
+                }
+            )
+            for op in operations[:-1]
+        )
+        or any(tensor.jagged_dim is not None for tensor in context.tensors)
+    ):
+        return 1
+
+    result = reduction["reductions"][0]
+    shape = tuple(reduction["result_shape"])
+    inputs = {value.name: value.type.shape for value in program.inputs}
+
+    if inputs.get(store.operands[1]) != shape:
+        return 1
+
+    # The epilogue must consume the reduced rows, never reindex the input tile.
+    available = {name for name, dims in inputs.items() if not dims}
+
+    for op in operations[:-1]:
+        if op.results and op.results[0].name == result:
+            available.add(result)
+        elif op.opcode in {"shape.dim", "dtype.constant", "dtype.of"} or (
+            is_pointwise_expression(op)
+            and all(name in available for name in op.operands)
+        ):
+            if all(value.type.shape in {(), shape} for value in op.results):
+                available.update(value.name for value in op.results)
+
+    if store.operands[0] not in available:
+        return 1
+
+    # Use a bounded power-of-two rectangle; one CTA can share layout decoding
+    # and launch overhead across many independent rows.
+    lanes = 1 << (int(extent) - 1).bit_length()
+
+    return min(128, 1024 // lanes)
 
 
 def register_ssa_passes(registry: "Registry") -> None:

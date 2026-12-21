@@ -1,5 +1,6 @@
 """Triton artifact materialization."""
 
+import ast
 import ctypes
 import functools
 import os
@@ -8,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -35,6 +37,7 @@ from ninetoothed.dtype import normalize_dtype
 from ninetoothed.targets import runtime_device_types
 
 _TRITON_AOT_LAUNCHER_SCHEMA = 2
+_MAX_EXACT_DOT_LAYOUTS = 8
 _TRITON_MODULE_PATTERN = re.compile(
     r"^CUmodule ([A-Za-z_][A-Za-z0-9_]*)_mod = NULL;$", re.MULTILINE
 )
@@ -130,7 +133,142 @@ def _ensure_c_compiler() -> None:
             return
 
 
+def _jit_matrix_layout(compilation):
+    """Specialize tiled matrix products on exact JIT-bound shapes and strides."""
+    artifact = compilation.artifact
+    kernel = compilation.kernel
+
+    if not artifact.metadata.get("program_mode", {}).get("block") or any(
+        spec.jagged_dim is not None for spec in kernel.tensors
+    ):
+        return compilation
+
+    # Higher-rank index expressions benefit from folding, but specializing
+    # every layout for every tuning candidate multiplies compilation work.
+    if len(compilation.launch_plan.tuning_candidates) > 1 and any(
+        int(spec.attrs.get("source_ndim", spec.ndim)) > 2 for spec in kernel.tensors
+    ):
+        return compilation
+
+    params = frozenset(
+        binding.name
+        for binding in compilation.launch_abi.kernel_args
+        if binding.kind in {"shape", "stride"}
+    ).intersection(kernel.metadata.get("runtime_shape_params", ()))
+
+    if not params:
+        return compilation
+
+    # Inspect and change only the emitted signature. Re-emitting the frontend
+    # SSA here would drop backend passes such as singleton-dot decomposition.
+    source = artifact.primary_source
+    name = f"{artifact.kernel_name}_kernel"
+    function = next(
+        node
+        for node in ast.parse(source).body
+        if isinstance(node, ast.FunctionDef) and node.name == name
+    )
+
+    if not any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "tl"
+        and node.func.attr == "dot"
+        for node in ast.walk(function)
+    ):
+        return compilation
+
+    lines = source.splitlines(keepends=True)
+
+    for arg in reversed(function.args.args):
+        if arg.arg in params and arg.annotation is None:
+            lineno = arg.end_lineno - 1
+            line = lines[lineno].encode("utf-8")
+            end = arg.end_col_offset
+            lines[lineno] = (line[:end] + b": tl.constexpr" + line[end:]).decode(
+                "utf-8"
+            )
+
+    # The canonical dynamic AOT source is untouched; JIT keys include the new
+    # source bytes and keep these autotuning results separate.
+    artifact = replace(
+        artifact,
+        sources=dict(artifact.sources) | {artifact.primary_source_name: "".join(lines)},
+    )
+
+    return replace(compilation, artifact=artifact)
+
+
 def _materialize(compilation):
+    from ninetoothed.compiler.runtime import (
+        _binding_value,
+        _empty_launch,
+        _public_values,
+    )
+
+    _ensure_c_compiler()
+    # Reloadable named artifacts must work from their source alone, without
+    # the in-memory admission state below.
+    exact = (
+        compilation
+        if compilation.launch_abi.named_layout is not None
+        else _jit_matrix_layout(compilation)
+    )
+    handle = _materialize_jit_source(exact)
+
+    if exact is compilation:
+        return handle
+
+    abi = compilation.launch_abi
+    bindings = tuple(
+        binding
+        for binding in abi.kernel_args
+        if binding.kind in {"shape", "stride"}
+        and binding.name in compilation.kernel.metadata["runtime_shape_params"]
+    )
+    devices = runtime_device_types(compilation)
+    primary = handle._launch
+    layouts = set()
+    lock = threading.Lock()
+    dynamic = None
+
+    def launch(*args, **kwargs):
+        nonlocal dynamic
+        public = _public_values(
+            abi, args, kwargs, specs=compilation.kernel.tensors, device_types=devices
+        )
+
+        if _empty_launch(abi, public):
+            return primary(*args, **kwargs)
+
+        layout = tuple(_binding_value(binding, public) for binding in bindings)
+
+        with lock:
+            # Never evict: replacing an admission would create another permanent
+            # Triton binary. Both sources retain independent tuning namespaces.
+            if len(layouts) < _MAX_EXACT_DOT_LAYOUTS:
+                layouts.add(layout)
+
+            use_exact = layout in layouts
+
+            if not use_exact and dynamic is None:
+                dynamic = _materialize_jit_source(compilation)
+
+        if use_exact:
+            return primary(*args, **kwargs)
+
+        result = dynamic(*args, **kwargs)
+        handle._selected_tuning_candidate = dynamic._selected_tuning_candidate
+
+        return result
+
+    handle._launch = launch
+
+    return handle
+
+
+def _materialize_jit_source(compilation):
     from ninetoothed.compiler.runtime import (
         Handle,
         _runtime_wrapper,
@@ -138,7 +276,6 @@ def _materialize(compilation):
         import_python_module,
     )
 
-    _ensure_c_compiler()
     artifact = compilation.artifact
     cache_key = compilation_cache_key(compilation)
     source = write_source(
@@ -201,9 +338,51 @@ def _materialize(compilation):
             handle,
             compilation,
             validate_bindings,
+            select_for_layout=_single_warp_row_selector(
+                compilation, by_launch, validate_bindings
+            ),
         )
 
+    if _requires_checked_row_vector(artifact):
+        handle._launch = _scalar_fallback_launch(compilation, handle._launch)
+
     return handle
+
+
+def _single_warp_row_selector(compilation, candidates, validate_bindings):
+    from ninetoothed.backends.triton import (
+        CUDA_WARP_SIZE,
+        default_cuda_row_vector_extent,
+    )
+
+    extent = default_cuda_row_vector_extent(
+        compilation.artifact.metadata, compilation.request.num_warps
+    )
+
+    if extent is None or extent.isdecimal():
+        return None
+
+    # Keep tuning whenever the candidates would differ in more than warp count.
+    # In particular, a meta binding can change the extent itself.
+    if (
+        any(c.get("meta_parameters") for c in candidates.values())
+        or len({c["num_stages"] for c in candidates.values()}) != 1
+    ):
+        return None
+
+    single_warp = next(
+        (launch for launch, c in candidates.items() if c["num_warps"] == 1), None
+    )
+
+    if single_warp is None:
+        return None
+
+    def select(public):
+        if 0 < validate_bindings(public) <= CUDA_WARP_SIZE:
+            return single_warp
+        return None
+
+    return select
 
 
 def _candidate_launch(compilation, launch, kernel, candidate, validate_bindings):
@@ -234,6 +413,121 @@ def _candidate_launch(compilation, launch, kernel, candidate, validate_bindings)
         prepare_invocation=_triton_prepare_invocation(function, kernel),
         validate_bindings=validate_bindings,
     )
+
+
+def _bind_compiled_triton_launcher(compiled, grid):
+    from triton import knobs
+    from triton.backends.nvidia.driver import CudaLauncher
+
+    launcher = compiled.run
+    dims = (grid + (1, 1, 1))[:3]
+
+    if (
+        type(launcher) is CudaLauncher
+        and not launcher.global_scratch_size
+        and not launcher.profile_scratch_size
+    ):
+        launch = launcher.launch
+        prefix = (launcher.launch_cooperative_grid, launcher.launch_pdl, None, None)
+    else:
+        launch = launcher
+        prefix = ()
+
+    def run(*args, stream):
+        metadata = compiled.launch_metadata(grid, stream, *args)
+        launch(
+            *dims,
+            stream,
+            compiled.function,
+            *prefix,
+            compiled.packed_metadata,
+            metadata,
+            knobs.runtime.launch_enter_hook,
+            knobs.runtime.launch_exit_hook,
+            *args,
+        )
+
+    return run
+
+
+def _cached_triton_runner(kernel, grid, kwargs):
+    """Replay a concrete Triton 3.5.1 CUDA specialization on its current stream."""
+    from triton import knobs
+    from triton.runtime import driver
+    from triton.runtime.jit import compute_cache_key
+
+    cuda = driver.active
+    knobs = knobs.runtime
+    bind_launcher = functools.lru_cache(maxsize=8)(
+        lambda compiled: _bind_compiled_triton_launcher(compiled, grid)
+    )
+
+    def run_jit(args):
+        return kernel.run(*args, grid=grid, warmup=False, **kwargs)
+
+    def run(*args):
+        if (
+            driver.active is not cuda
+            or kernel.pre_run_hooks
+            or kernel.debug
+            or knobs.debug
+        ):
+            return run_jit(args)
+
+        # Only Triton's current per-device cache can authorize a replay.
+        # Cache the binding of a launcher, never the selection of a binary.
+        device = cuda.get_current_device()
+        stream = cuda.get_current_stream(device)
+        cache, keys, _, _, binder = kernel.device_caches[device]
+        bound, specialization, options = binder(
+            *args,
+            **(kwargs | {"debug": kwargs.get("debug", kernel.debug) or knobs.debug}),
+        )
+        compiled = cache.get(compute_cache_key(keys, specialization, options))
+
+        if compiled is None or hasattr(compiled, "result"):
+            return run_jit(args)
+
+        for (name, _), (value, namespace) in kernel.used_global_vals.items():
+            if namespace.get(name, _MISSING_TRITON_GLOBAL) != value:
+                return run_jit(args)
+        return bind_launcher(compiled)(*bound.values(), stream=stream)
+
+    return run
+
+
+_MISSING_TRITON_GLOBAL = object()
+
+
+def _prepare_cached_triton_runner(kernel, grid, args, kwargs, tensor_indices):
+    # Only Triton 3.5.1 CUDA uses the specialization and compiled-runner
+    # contracts below; other backends/releases use their ordinary JIT binder.
+    triton = sys.modules.get("triton")
+    torch = sys.modules.get("torch")
+
+    if (
+        triton is None
+        or triton.__version__ != "3.5.1"
+        or torch is None
+        or not isinstance(grid, tuple)
+        or kwargs.get("debug")
+        or not tensor_indices
+    ):
+        return None
+
+    from triton.backends.nvidia.driver import CudaDriver
+    from triton.runtime import driver
+    from triton.runtime.jit import JITFunction
+
+    if type(kernel) is not JITFunction or type(driver.active) is not CudaDriver:
+        return None
+
+    for index in tensor_indices:
+        value = args[index]
+
+        if type(value) is not torch.Tensor or kernel.params[index].is_constexpr:
+            return None
+    return _cached_triton_runner(kernel, grid, kwargs)
 
 
 def _triton_prepare_invocation(function, kernel):
@@ -302,6 +596,10 @@ def _triton_prepare_invocation(function, kernel):
         call: object
         requires_values: bool
 
+        @property
+        def reusable_by_layout(self):
+            return not self.requires_values
+
         def __call__(self, values, args, kwargs):
             if self.requires_values:
                 self.call.invoke(values, args, kwargs)
@@ -350,7 +648,17 @@ def _triton_prepare_invocation(function, kernel):
         source = (
             "def invoke(_args, _kwargs):\n    _function(" + ", ".join(expressions) + ")"
         )
-        exec(compile(source, "<ninetoothed-triton-invocation>", "exec"), namespace)
+        code = _INVOCATION_CODE.get(source)
+
+        if code is None:
+            if len(_INVOCATION_CODE) >= 1024:
+                _INVOCATION_CODE.clear()
+
+            code = _INVOCATION_CODE[source] = compile(
+                source, "<ninetoothed-triton-invocation>", "exec"
+            )
+
+        exec(code, namespace)
 
         return namespace["invoke"]
 
@@ -362,7 +670,7 @@ def _triton_prepare_invocation(function, kernel):
                 bound_kernel = kernel[grid]
 
                 def capture(*args, **kwargs):
-                    calls.append((bound_kernel, args, kwargs))
+                    calls.append((grid, bound_kernel, args, kwargs))
 
                 return capture
 
@@ -385,7 +693,7 @@ def _triton_prepare_invocation(function, kernel):
         if len(calls) != 1:
             return None
 
-        bound_kernel, args, kwargs = calls[0]
+        grid, bound_kernel, args, kwargs = calls[0]
         planned_args = tuple(
             plan_value(value, values, static_values, call_sources) for value in args
         )
@@ -411,10 +719,25 @@ def _triton_prepare_invocation(function, kernel):
         if requires_values:
             return InvocationPlan(planned_call, True)
 
+        cached_runner = None
+
+        if all(isinstance(value, Literal) for _, value in planned_kwargs):
+            cached_runner = _prepare_cached_triton_runner(
+                kernel,
+                grid,
+                args,
+                kwargs,
+                tuple(
+                    index
+                    for index, value in enumerate(planned_args)
+                    if isinstance(value, CallRef)
+                ),
+            )
+
         direct_call = build_direct_invocation(
-            planned_call.function,
-            planned_call.args,
-            planned_call.kwargs,
+            cached_runner if cached_runner is not None else bound_kernel,
+            planned_args,
+            () if cached_runner is not None else planned_kwargs,
         )
 
         return InvocationPlan(direct_call, False)
@@ -496,30 +819,65 @@ def _tuned_runtime_launch(
     handle,
     compilation,
     validate_bindings=None,
+    *,
+    select_for_layout=None,
 ):
     from ninetoothed.compiler.runtime import (
         _arm_prepared_runtime_launch,
         _empty_launch,
         _first_output,
+        _layout_replay_guard,
         _public_values,
         _remember_verified_runtime_call,
+        _reusable_layout_launch,
         _runtime_call_identity,
+        _runtime_layout_key,
     )
 
+    lock = threading.RLock()
     active_identity = None
     active = None
     prepared_calls = {}
+    # Prepared launches are evicted as soon as an argument tensor dies, which
+    # happens on every call when the caller allocates its output or passes a
+    # temporary view.  Keep the tuning selection itself independently so that
+    # such calls prepare once instead of re-entering the tuner and preparing
+    # a second time.
+    selections = {}
+    layouts = {}
+    active_layout = None
+
+    def remember_layout(layout, selected, prepared, args, kwargs):
+        nonlocal active_layout
+
+        if layout is None:
+            return
+
+        reusable = _reusable_layout_launch(prepared)
+
+        if reusable is None:
+            return
+
+        guard = _layout_replay_guard(layout, args, kwargs)
+
+        with lock:
+            _remember_verified_runtime_call(layouts, layout, (selected, reusable))
+
+            if guard is not None:
+                active_layout = (guard, selected, reusable)
 
     def evict(identity, token):
         nonlocal active, active_identity
-        cached = prepared_calls.get(identity)
 
-        if cached is not None and cached[2].cache_token is token:
-            prepared_calls.pop(identity, None)
+        with lock:
+            cached = prepared_calls.get(identity)
 
-        if active is not None and active[2].cache_token is token:
-            active = None
-            active_identity = None
+            if cached is not None and cached[2].cache_token is token:
+                prepared_calls.pop(identity, None)
+
+            if active is not None and active[2].cache_token is token:
+                active = None
+                active_identity = None
 
     def activate(identity, entry):
         nonlocal active, active_identity
@@ -529,6 +887,10 @@ def _tuned_runtime_launch(
 
     def record(selected):
         handle._selected_tuning_candidate = candidates_by_launch[selected]
+
+    def select(selection_key, selected):
+        with lock:
+            _remember_verified_runtime_call(selections, selection_key, selected)
 
     def remember(identity, selection_key, selected, prepared):
         token = object()
@@ -542,8 +904,10 @@ def _tuned_runtime_launch(
             return None
 
         entry = (selection_key, selected, prepared)
-        _remember_verified_runtime_call(prepared_calls, identity, entry)
-        activate(identity, entry)
+
+        with lock:
+            _remember_verified_runtime_call(prepared_calls, identity, entry)
+            activate(identity, entry)
 
         return prepared
 
@@ -554,8 +918,17 @@ def _tuned_runtime_launch(
             return None
 
     def launch(*args, **kwargs):
-        active_snapshot = active
-        active_identity_snapshot = active_identity
+        recent = active_layout
+
+        if recent is not None and recent[0](args, kwargs):
+            record(recent[1])
+
+            return recent[2].invoker(recent[2], args, kwargs)
+
+        with lock:
+            active_snapshot = active
+            active_identity_snapshot = active_identity
+
         identity = _runtime_call_identity(args, kwargs)
 
         if (
@@ -573,17 +946,33 @@ def _tuned_runtime_launch(
                 kwargs,
             )
 
-        cached = prepared_calls.pop(identity, None)
+        with lock:
+            cached = prepared_calls.pop(identity, None)
 
         if cached is not None and cached[2].matches(
             args,
             kwargs,
             identity_verified=True,
         ):
-            prepared_calls[identity] = cached
-            activate(identity, cached)
+            with lock:
+                _remember_verified_runtime_call(prepared_calls, identity, cached)
+                activate(identity, cached)
 
             return cached[1]._ninetoothed_invoke_prepared(cached[2], args, kwargs)
+
+        layout = _runtime_layout_key(args, kwargs)
+
+        with lock:
+            reuse = layouts.get(layout) if layout is not None else None
+
+        if reuse is not None:
+            # Same shapes, strides, dtypes, devices, scalars and aliasing as
+            # an earlier call: validation and launch planning would produce
+            # the same result, so replay the prepared static invocation with
+            # the current tensors.
+            record(reuse[0])
+
+            return reuse[0]._ninetoothed_invoke_prepared(reuse[1], args, kwargs)
 
         public = _public_values(
             compilation.launch_abi,
@@ -602,17 +991,28 @@ def _tuned_runtime_launch(
         key = tuner._make_arg_key(args, kwargs)
         alias_signature = _runtime_alias_signature(compilation.launch_abi, public)
         selection_key = (key, alias_signature)
-        selected = next(
-            (
-                entry[1]
-                for entry in reversed(tuple(prepared_calls.values()))
-                if entry[0] == selection_key
-            ),
-            None,
-        )
 
-        if selected is None and cached is not None and cached[0] == selection_key:
-            selected = cached[1]
+        with lock:
+            selected = next(
+                (
+                    entry[1]
+                    for entry in reversed(tuple(prepared_calls.values()))
+                    if entry[0] == selection_key
+                ),
+                None,
+            )
+
+            if selected is None and cached is not None and cached[0] == selection_key:
+                selected = cached[1]
+
+            if selected is None:
+                selected = selections.get(selection_key)
+
+        if selected is None and select_for_layout is not None:
+            selected = select_for_layout(public)
+
+            if selected is not None:
+                select(selection_key, selected)
 
         if selected is None and alias_signature:
             selected = tuner._funcs[0]
@@ -637,6 +1037,7 @@ def _tuned_runtime_launch(
                     selected,
                     prepared,
                 )
+                remember_layout(layout, selected, prepared, args, kwargs)
 
             record(selected)
 
@@ -645,6 +1046,7 @@ def _tuned_runtime_launch(
         if selected is None:
             result = tuner(*args, **kwargs)
             selected = tuner._best_func[key]
+            select(selection_key, selected)
             record(selected)
 
             try:
@@ -653,6 +1055,7 @@ def _tuned_runtime_launch(
                 return result
 
             remember_best_effort(identity, selection_key, selected, prepared)
+            remember_layout(layout, selected, prepared, args, kwargs)
 
             return result
 
@@ -671,6 +1074,7 @@ def _tuned_runtime_launch(
         )
         record(selected)
         remember_best_effort(identity, selection_key, selected, prepared)
+        remember_layout(layout, selected, prepared, args, kwargs)
 
         return result
 
@@ -692,9 +1096,8 @@ def _triton_specialization_key(compilation, args, kwargs):
             continue
 
         value = public[binding.source]
-        shape = getattr(value, "shape", None)
 
-        if shape is not None and not tuple(shape) and hasattr(value, "item"):
+        if hasattr(value, "item"):
             value = value.item()
 
         scalar_values.append((binding.source, type(value).__name__, repr(value)))
@@ -723,26 +1126,75 @@ def _runtime_validator(compilation, validate_bindings):
 
 
 def _runtime_binding_validator(compilation):
-    validators = tuple(
-        validator
-        for validator in (
-            _runtime_vector_validator(compilation),
-            build_layout_transfer_validator(
-                getattr(compilation.artifact, "metadata", {}),
-                compilation.launch_abi,
-            ),
-        )
-        if validator is not None
+    validate_vector = _runtime_vector_validator(compilation)
+    validate_transfer = build_layout_transfer_validator(
+        getattr(compilation.artifact, "metadata", {}), compilation.launch_abi
     )
 
-    if not validators:
-        return None
+    if validate_vector is None or validate_transfer is None:
+        return validate_vector or validate_transfer
 
     def validate(public):
-        for validator in validators:
-            validator(public)
+        extent = validate_vector(public)
+        validate_transfer(public)
+
+        return extent
 
     return validate
+
+
+# Compiled direct-invocation stubs keyed by their source; the source only
+# names namespace slots, so the same code object serves every launch.
+_INVOCATION_CODE = {}
+
+
+class RowVectorExtentError(ValueError):
+    """A row-vector reduction extent exceeds the backend vector limit."""
+
+
+def _requires_checked_row_vector(artifact):
+    schedule = getattr(artifact, "metadata", {}).get("ssa_schedule", {})
+    reduction = schedule.get("reduction", {})
+
+    return reduction.get("mode") == "row-vector" and reduction.get("shape_constraints")
+
+
+def _scalar_fallback_request(compilation):
+    request = compilation.request
+    options = {
+        name: dict(value) for name, value in (request.pass_options or {}).items()
+    }
+    options.setdefault("ssa.analyze_effects", {})["symbolic_store_row_vector"] = False
+
+    return replace(request, pass_options=options)
+
+
+def _scalar_fallback_launch(compilation, primary):
+    """Dispatch rows too wide for a relaxed row-vector schedule to a fallback.
+
+    Row-vector schedules accepted only because their store shapes are checked
+    at launch (``shape_constraints``) replaced a scalar-fallback schedule that
+    had no width limit, so keep that behavior for very wide rows by compiling
+    the scalar-fallback variant on first use.
+    """
+    fallback = None
+
+    def launch(*args, **kwargs):
+        nonlocal fallback
+
+        try:
+            return primary(*args, **kwargs)
+        except RowVectorExtentError:
+            if fallback is None:
+                from ninetoothed.compiler.driver import DEFAULT_COMPILER
+
+                fallback = DEFAULT_COMPILER.materialize(
+                    _scalar_fallback_request(compilation), mode="jit"
+                )
+
+            return fallback(*args, **kwargs)
+
+    return launch
 
 
 def _runtime_vector_validator(compilation):
@@ -764,11 +1216,18 @@ def _runtime_vector_validator(compilation):
         )
         for actual, expected in reduction.get("program_constraints", ())
     )
+    shape_constraints = tuple(
+        (
+            tuple(sympy.sympify(str(value)) for value in actual),
+            tuple(sympy.sympify(str(value)) for value in expected),
+        )
+        for actual, expected in reduction.get("shape_constraints", ())
+    )
     expressions = (
         extent_expression,
         *(
             expression
-            for constraint in program_constraints
+            for constraint in program_constraints + shape_constraints
             for shape in constraint
             for expression in shape
         ),
@@ -790,14 +1249,20 @@ def _runtime_vector_validator(compilation):
 
     from ninetoothed.compiler.runtime import _binding_value
 
-    last_values = None
+    # Auto-tuning candidates bind different meta values (for example block
+    # sizes), so remember every validated binding instead of only the last
+    # one; re-running the symbolic checks on each launch dominated the host
+    # time of small kernels.
+    validated = {}
 
     def validate(public):
-        nonlocal last_values
-        values = tuple(_binding_value(binding, public) for _symbol, binding in symbols)
+        bound = (_binding_value(binding, public) for _symbol, binding in symbols)
+        values = tuple(
+            value.item() if hasattr(value, "item") else value for value in bound
+        )
 
-        if values == last_values:
-            return
+        if values in validated:
+            return validated[values]
 
         substitutions = {
             symbol: value for (symbol, _binding), value in zip(symbols, values)
@@ -810,16 +1275,6 @@ def _runtime_vector_validator(compilation):
                 names = ", ".join(sorted(map(str, resolved.free_symbols)))
                 raise ValueError(f"Unresolved Triton row-vector symbols: {names}.")
             return int(resolved)
-
-        extent = resolve(extent_expression)
-
-        if limit is not None and extent > limit:
-            block = 1 << (extent - 1).bit_length()
-            raise ValueError(
-                f"Triton row-vector reduction extent {extent} requires "
-                f"BLOCK={block}, exceeding the backend tensor numel limit "
-                f"{limit}; hierarchical reduction is not implemented."
-            )
 
         for actual, expected in program_constraints:
             actual_total = 1
@@ -837,13 +1292,45 @@ def _runtime_vector_validator(compilation):
                     "domains do not match; separate kernels are required."
                 )
 
-        last_values = values
+        for stored, target in shape_constraints:
+            stored_dims = tuple(resolve(expression) for expression in stored)
+            target_dims = tuple(resolve(expression) for expression in target)
+
+            if stored_dims != target_dims:
+                raise ValueError(
+                    "Triton row-vector reduction stores a value of shape "
+                    f"{stored_dims} into an output tile of shape {target_dims}; "
+                    "the value and output tiles do not match."
+                )
+
+        extent = resolve(extent_expression)
+
+        if limit is not None and extent > limit:
+            block = 1 << (extent - 1).bit_length()
+            raise RowVectorExtentError(
+                f"Triton row-vector reduction extent {extent} requires "
+                f"BLOCK={block}, exceeding the backend tensor numel limit "
+                f"{limit}; hierarchical reduction is not implemented."
+            )
+
+        if len(validated) >= 64:
+            validated.clear()
+
+        validated[values] = extent
+
+        return extent
 
     return validate
 
 
 def _aot_materialize(compilation, *, output_dir):
     from ninetoothed.compiler.runtime import Handle, _publish_library
+
+    if _requires_checked_row_vector(compilation.artifact):
+        # A binary launcher cannot rely on the Torch JIT validation wrapper.
+        from ninetoothed.compiler.driver import DEFAULT_COMPILER
+
+        compilation = DEFAULT_COMPILER.compile(_scalar_fallback_request(compilation))
 
     compilation = _select_aot_candidate(compilation)
     artifact = compilation.artifact
