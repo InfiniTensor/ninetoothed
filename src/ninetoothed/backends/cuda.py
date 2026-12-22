@@ -18,6 +18,7 @@ from ninetoothed.backends.toolchain import (
     cuda_compute_capability,
     normalize_cuda_arch,
 )
+from ninetoothed.compiler.materialization import MaterializationPolicy
 from ninetoothed.compiler.passes import (
     Context,
     OptimizeSchedule,
@@ -31,6 +32,11 @@ if TYPE_CHECKING:
 
 class CudaBackend(Backend):
     name = Target.CUDA
+    # Preserve the previous launch threshold and scratch allowance for narrow
+    # operands with large intermediate products. Explicit limits take precedence.
+    materialization_policy = MaterializationPolicy(
+        min_saved_work=1 << 23, auto_scratch_floor=8 << 20
+    )
     supported_options = frozenset(
         {
             "arch",

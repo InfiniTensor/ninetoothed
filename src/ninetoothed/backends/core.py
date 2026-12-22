@@ -95,6 +95,7 @@ class Backend:
 
     name: Target | str
     capability: Capability
+    materialization_policy = None
     supported_options: frozenset[str] = frozenset()
 
     def normalize_options(self, options: Mapping[str, Any]) -> Mapping[str, Any]:

@@ -257,7 +257,29 @@ def test_materialization_snapshots_stage_abi_and_aot_contract():
 
     multi_tile = _compilation(arrangement=padded)
     assert not multi_tile.artifact.execution_plans.get("materialization")
+    metadata = multi_tile.artifact.metadata["ssa_metadata"]["materialization"]
+    assert "full matrix" in metadata["reason"]
     plan, stages = stage_compilations(compilation)
+
+    def selection(**options):
+        artifact = _compilation(
+            pass_options={"ssa.plan_materialization": options}
+        ).artifact
+        return artifact.metadata["ssa_metadata"]["materialization"]
+
+    # A larger problem can grow the automatic budget without weakening a cap.
+    large = _compilation(size=2048).artifact.metadata["ssa_metadata"]["materialization"]
+    assert large["selected"] and large["max_scratch_bytes"] >= large["scratch_bytes"]
+    size = plan.scratch[0].nbytes
+    work = plan.estimated_saved_work
+    assert selection(max_scratch_bytes=size, min_saved_work=work)["selected"]
+    rejected = selection(max_scratch_bytes=size - 1, enabled=True)
+    assert rejected["reason"] == "scratch budget exceeded"
+    assert rejected["required_scratch_bytes"] == size
+    assert selection(min_saved_work=work + 1)["reason"] == "insufficient saved work"
+    with pytest.raises(ValueError, match="max_scratch_bytes"):
+        selection(max_scratch_bytes=True)
+
     assert len(stages) == 2
     assert all(
         not stage.artifact.execution_plans.get("materialization") for stage in stages

@@ -20,6 +20,25 @@ from ninetoothed.dtype import normalize_dtype
 from ninetoothed.ir import TensorSpec, ssa
 
 
+@dataclass(frozen=True, kw_only=True)
+class MaterializationPolicy:
+    """Per-launch savings and per-call temporary storage limits."""
+
+    min_saved_work: int = 0
+    auto_scratch_floor: int = 0
+    max_scratch_bytes: int | None = None
+
+    def __post_init__(self):
+        for name, value in vars(self).items():
+            if name == "max_scratch_bytes" and value is None:
+                continue
+            if type(value) is not int or value < 0:
+                raise ValueError(f"{name} must be a non-negative integer.")
+
+
+_DTYPE_BYTES = {"float16": 2, "float32": 4}
+
+
 @dataclass(frozen=True)
 class ScratchTensor:
     value: str
@@ -29,9 +48,7 @@ class ScratchTensor:
 
     @property
     def nbytes(self):
-        return (
-            math.prod(map(int, self.shape)) * {"float16": 2, "float32": 4}[self.dtype]
-        )
+        return math.prod(map(int, self.shape)) * _DTYPE_BYTES[self.dtype]
 
 
 @dataclass(frozen=True)
@@ -154,9 +171,15 @@ def _static_matrix(type_):
         return False
 
 
-def plan_materialization(
-    program, *, max_scratch_bytes=8 * 1024 * 1024, min_saved_work=0
-):
+def plan_materialization(program, *, max_scratch_bytes=None, min_saved_work=0):
+    """Return a plan without the backend selection diagnostics."""
+    policy = MaterializationPolicy(
+        max_scratch_bytes=max_scratch_bytes, min_saved_work=min_saved_work
+    )
+    return select_materialization(program, policy)[0]
+
+
+def select_materialization(program, policy):
     """Select static full-domain, effect-free graphs containing dependent dots.
 
     Cuts depend on def-use and expensive producer ancestry. The pass preserves
@@ -169,18 +192,18 @@ def plan_materialization(
     program = canonicalize_dtype_expressions(program)
 
     if len(program.blocks) != 1:
-        return None
+        return None, {"reason": "multiple blocks"}
 
     ops = program.blocks[0].operations
     stores = [op for op in ops if op.opcode == "mem.store"]
 
     if len(stores) != 1 or ops[-1] is not stores[0] or len(stores[0].operands) != 2:
-        return None
+        return None, {"reason": "requires a single final store"}
 
     store = stores[0]
 
     if set(store.attrs) - {"target", "target_shape"}:
-        return None
+        return None, {"reason": "indexed or nonstandard store"}
 
     # A cut preserves values, not the producer's storage layout or reduction order.
     if any(
@@ -192,10 +215,10 @@ def plan_materialization(
         )
         for op in ops
     ):
-        return None
+        return None, {"reason": "unsupported operation or control flow"}
 
     if any(len(op.results) != 1 for op in ops if op is not store):
-        return None
+        return None, {"reason": "requires single-result operations"}
 
     inputs = {value.name: value for value in program.inputs}
     defs = {op.results[0].name: op for op in ops if op.results}
@@ -211,17 +234,17 @@ def plan_materialization(
         or normalize_dtype(value.type.dtype) not in {"float16", "float32"}
         for value in program.inputs
     ):
-        return None
+        return None, {"reason": "requires static full matrix tiles in FP16 or FP32"}
 
     output = inputs.get(store.operands[1])
 
     if output is None or tuple(map(str, output.type.shape)) != tuple(
         map(str, store.attrs.get("target_shape", output.type.shape))
     ):
-        return None
+        return None, {"reason": "partial output store"}
 
     if any(output.name in operation_value_references(op) for op in ops[:-1]):
-        return None
+        return None, {"reason": "output is read"}
 
     physical = tuple(map(str, output.type.attrs.get("source_shape", output.type.shape)))
 
@@ -229,12 +252,12 @@ def plan_materialization(
         physical != tuple(map(str, output.type.shape))
         or tuple(map(str, types[store.operands[0]].shape)) != physical
     ):
-        return None
+        return None, {"reason": "incompatible output layout"}
 
     dots = [op for op in ops if op.opcode in {"linalg.dot", "linalg.matmul"}]
 
     if len(dots) < 2 or any(not _static_matrix(op.results[0].type) for op in dots):
-        return None
+        return None, {"reason": "requires dependent static matrix products"}
 
     uses = Counter((store.operands[0],))
 
@@ -284,15 +307,16 @@ def plan_materialization(
         try:
             work = math.prod(map(int, types[value].shape)) * int(extent)
         except (TypeError, ValueError):
-            return None
+            return None, {"reason": "dynamic reduction extent"}
 
         saved = work * (repeats - 1)
 
-        if saved >= min_saved_work:
+        if saved >= policy.min_saved_work:
             savings[value] = saved
 
     if not savings:
-        return None
+        reason = "insufficient saved work" if consumers else "no reused matrix product"
+        return None, {"reason": reason}
 
     ordered = [op.results[0].name for op in dots if op.results[0].name in savings]
     used_names = (
@@ -312,19 +336,30 @@ def plan_materialization(
         dtype = normalize_dtype(type_.dtype)
 
         if not _static_matrix(type_) or dtype not in {"float16", "float32"}:
-            return None
+            return None, {"reason": "unsupported intermediate type"}
 
         name = f"nt_materialized_{index}"
 
         if name in used_names or any(
             f"{name}_stride_{axis}" in used_names for axis in range(2)
         ):
-            return None
+            return None, {"reason": "scratch name collision"}
 
         scratch.append(ScratchTensor(value, name, tuple(map(str, type_.shape)), dtype))
 
-    if sum(tensor.nbytes for tensor in scratch) > max_scratch_bytes:
-        return None
+    # Use static, logical sizes to keep the automatic budget cacheable.
+    limit = policy.max_scratch_bytes
+    if limit is None:
+        footprint = sum(
+            math.prod(map(int, value.type.shape))
+            * _DTYPE_BYTES[normalize_dtype(value.type.dtype)]
+            for value in program.inputs
+        )
+        limit = max(policy.auto_scratch_floor, footprint)
+    required = sum(tensor.nbytes for tensor in scratch)
+    budget = {"max_scratch_bytes": limit, "required_scratch_bytes": required}
+    if required > limit:
+        return None, {**budget, "reason": "scratch budget exceeded"}
 
     available = {}
     stages = []
@@ -433,15 +468,18 @@ def plan_materialization(
 
     stages.append(stage(store.operands[0], None))
 
-    return MaterializationPlan(
+    plan = MaterializationPlan(
         tuple(stages), tuple(scratch), snapshot, snapshot, sum(savings.values())
     )
+    return plan, budget
 
 
 __all__ = [
     "MaterializationPlan",
+    "MaterializationPolicy",
     "MaterializationStage",
     "ScratchTensor",
     "dense_scratch_spec",
     "plan_materialization",
+    "select_materialization",
 ]

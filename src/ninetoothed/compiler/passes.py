@@ -399,35 +399,41 @@ class PlanMaterialization(Pass):
     name = "ssa.plan_materialization"
     category = HARDWARE_INDEPENDENT
     phase = "canonicalization"
-    supported_backends = (Target.CUDA,)
 
     def run(self, program: ssa.Program, context: Context) -> ssa.Program:
+        from ninetoothed.backends import default_registry
+        from ninetoothed.compiler.materialization import select_materialization
+
+        policy = default_registry().get(context.backend).materialization_policy
+        if policy is None:
+            raise ValueError(f"{context.backend.value} cannot execute SSA stages.")
+
         options = _reuse_options(context, self.name)
-        default = context.backend == Target.CUDA
-
-        enabled = options.get("enabled", default)
-
-        if enabled and context.backend != Target.CUDA:
-            raise ValueError(
-                "SSA materialization currently requires the CUDA stage consumer."
-            )
-
-        from ninetoothed.compiler.materialization import plan_materialization
-
-        # Require substantial avoided multiply-adds per extra CUDA launch.
-        minimum = 0 if options.get("enabled") is True else 1 << 23
-        plan = (
-            plan_materialization(program, min_saved_work=minimum) if enabled else None
+        explicit = options.get("enabled")
+        # Explicit opt-in bypasses the launch threshold, never the memory budget.
+        policy = replace(
+            policy,
+            min_saved_work=options.get(
+                "min_saved_work", 0 if explicit else policy.min_saved_work
+            ),
+            max_scratch_bytes=options.get(
+                "max_scratch_bytes", policy.max_scratch_bytes
+            ),
         )
-        program = replace(program, plans={**program.plans, "materialization": plan})
+        if explicit is False:
+            plan, diagnostic = None, {"reason": "disabled"}
+        else:
+            plan, diagnostic = select_materialization(program, policy)
 
+        program = replace(program, plans={**program.plans, "materialization": plan})
         return _with_metadata(
             program,
             materialization={
-                "enabled": enabled,
-                "explicitly_enabled": enabled and options.get("enabled") is True,
+                "enabled": explicit is not False,
+                "explicitly_enabled": explicit is True,
                 "selected": plan is not None,
-                "minimum_saved_work": minimum,
+                "minimum_saved_work": policy.min_saved_work,
+                **diagnostic,
                 **(plan.metadata() if plan else {}),
             },
         )
@@ -439,8 +445,13 @@ def _reuse_options(context, name):
     options = {"enabled": defaults["enabled"]} if "enabled" in defaults else {}
     options.update(context.pass_options.get(name, {}))
 
-    if set(options) - {"enabled"} or not isinstance(options.get("enabled", True), bool):
-        raise ValueError(f"SSA pass `{name}` only accepts a boolean `enabled` option.")
+    allowed = {"enabled"}
+    if name == PlanMaterialization.name:
+        allowed.update(("min_saved_work", "max_scratch_bytes"))
+    if not isinstance(options.get("enabled", True), bool):
+        raise ValueError(f"SSA pass `{name}` requires a boolean `enabled` option.")
+    if set(options) - allowed:
+        raise ValueError(f"Invalid options for SSA pass `{name}`: {options!r}.")
     return options
 
 
@@ -937,6 +948,7 @@ class ValidateTargetCapabilities(Pass):
 
 
 def create_default_registry() -> Registry:
+    from ninetoothed.backends import default_registry
     from ninetoothed.compiler.row_reductions import GroupReductionRows
 
     registry = Registry()
@@ -944,7 +956,18 @@ def create_default_registry() -> Registry:
     registry.register(UnrollStaticElementwiseLoops, tags=("generic", "unroll"))
     registry.register(CommonSubexpressionElimination, tags=("generic", "reuse"))
     registry.register(AnalyzeEffects, tags=("generic", "analysis", "required"))
-    registry.register(PlanMaterialization, tags=("generic", "materialization"))
+    backends = default_registry()
+    staged = tuple(
+        target
+        for target in Target
+        if backends.get(target).materialization_policy is not None
+    )
+    if staged:
+        registry.register(
+            PlanMaterialization,
+            supported_backends=staged,
+            tags=("generic", "materialization"),
+        )
     registry.register(SelectSchedule, tags=("schedule",))
     registry.register(GroupReductionRows, tags=("schedule", "reduction"))
     _register_backend_passes(registry)
