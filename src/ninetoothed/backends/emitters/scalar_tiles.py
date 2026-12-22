@@ -193,9 +193,9 @@ def plan_scalar_tiles(context, target, *, storage, budget, inline_elementwise=Fa
     active = {}
     declarations = []
 
-    def shape(name):
+    def shape(name, target_shape=None):
         type_ = context.value_types[name]
-        axes = tuple(map(str, type_.shape))
+        axes = tuple(map(str, type_.shape if target_shape is None else target_shape))
 
         if type_.kind != "tensor":
             if axes:
@@ -370,8 +370,13 @@ def plan_scalar_tiles(context, target, *, storage, budget, inline_elementwise=Fa
                     local.lines.extend("    " + line for line in branch_lines)
                     local.lines.append("}")
             elif op.opcode == "mem.store":
-                value = op.operands[0]
-                axes = shape(value)
+                value, destination = op.operands[:2]
+
+                if op.attrs.get("source") or op.attrs.get("indices"):
+                    axes = shape(value)
+                else:
+                    axes = shape(destination, op.attrs.get("target_shape"))
+
                 index = common.fresh_temp(local, "nt_tile_store")
                 coordinates = common.coords_from_linear(index, axes, target)
                 statements = []

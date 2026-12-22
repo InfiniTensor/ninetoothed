@@ -17,12 +17,11 @@ from ninetoothed.frontend.python import from_source
 from ninetoothed.ir import TensorSpec, ssa
 
 
-def _program(source, names=("x", "out")):
+def _program(source, names=("x", "out"), *, dtype="float32"):
     return from_source(
         source,
         tuple(
-            TensorSpec(name=name, ndim=2, shape=(8, 8), dtype="float32")
-            for name in names
+            TensorSpec(name=name, ndim=2, shape=(8, 8), dtype=dtype) for name in names
         ),
         kind="reuse_case",
     )
@@ -157,6 +156,12 @@ def test_cse_preserves_types_effects_and_signed_zero():
 
 
 def test_static_unroll_preserves_order_and_bounds():
+    rounded = _program(
+        "def app(x, out):\n    v = x\n    for i in range(1):\n        v = ntl.sqrt(v)\n    out = v - 1.0\n",
+        dtype="float16",
+    )
+    assert not unroll_static_elementwise_loops(rounded)[1]
+
     for iterations in (0, 4, 9):
         program = _program(
             f"def app(x, out):\n    value = x\n    for i in range({iterations}):\n        value = value * 0.25 + x\n    out = value\n"
@@ -402,6 +407,22 @@ def test_cuda_reuse_pipeline_numerics_stream_and_aot(tmp_path):
 
     if not torch.cuda.is_available():
         pytest.skip("CUDA device required")
+
+    def symmetric(a, b, out):
+        out = (a @ b) + (a @ b).T  # noqa: F841
+
+    for dtype in (torch.float16, torch.bfloat16):
+        if dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
+            continue
+
+        x = torch.eye(32, dtype=dtype)
+        y = torch.zeros_like(x)
+        y[1, 17] = 65536 if dtype == torch.bfloat16 else 1
+        out = torch.empty_like(x, device="cuda")
+        matrix = nt.Tensor(shape=x.shape, dtype=str(dtype))
+        kernel = nt.make(_arrangement, symmetric, (matrix,) * 3, backend="cuda")
+        kernel(x.cuda(), y.cuda(), out)
+        torch.testing.assert_close(out.cpu(), y + y.T, atol=0, rtol=0)
 
     for dtype in (torch.float32, torch.float16):
         if dtype == torch.float16:

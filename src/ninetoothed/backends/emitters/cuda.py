@@ -57,6 +57,9 @@ class CudaTarget(CComputedTypesMixin, EmitterTarget):
             self.native_block_matmul
             and kernel.ssa.metadata.get("schedule", {}).get("mma_shape")
             == {"m": 16, "n": 16, "k": 16}
+            # Explicit schedules can bypass candidate selection.
+            and common.program_facts(kernel.ssa, "analysis").get("dot_input_dtypes")
+            == ("float16", "float16")
             and sum(
                 operation.opcode in {"linalg.dot", "linalg.matmul"}
                 for operation in operations
@@ -257,7 +260,10 @@ class CudaTarget(CComputedTypesMixin, EmitterTarget):
         return _emit_cuda_direct_dot_operand(name, coords, context)
 
     def emit_block_dot(self, operation, context, coords=None):
-        return _emit_cuda_wmma_dot(operation, context, coords=coords)
+        # Each lane owns exactly its output element in the WMMA fragment.
+        if coords != context.coordinate_exprs:
+            return None
+        return _emit_cuda_wmma_dot(operation, context)
 
     def emit_reduction_loop(self, local, operation, context):
         if not context.native_block_program:
@@ -724,20 +730,11 @@ def _emit_cuda_direct_dot_operand(
     return ctx.target.load(name, source_index), mask
 
 
-def _emit_cuda_wmma_dot(
-    op: ssa.Operation, ctx: _EmitContext, *, coords: tuple[str, ...] | None
-) -> str:
+def _emit_cuda_wmma_dot(op: ssa.Operation, ctx: _EmitContext) -> str:
     lhs, rhs = op.operands[:2]
     lhs_axes = _value_axes(lhs, ctx)
     rhs_axes = _value_axes(rhs, ctx)
-    result_axes = tuple(str(dim) for dim in op.results[0].type.shape)
-    result_coords = (
-        tuple(coords) if coords is not None else _current_coords(result_axes, ctx)
-    )
-
-    if len(result_coords) != 2:
-        raise ValueError("CUDA WMMA dot lowering requires a rank-2 result domain.")
-
+    result_coords = ctx.coordinate_exprs
     local = f"{_local_symbol(op.results[0].name, ctx)}_wmma"
     row_base = f"(({result_coords[0]}) / 16) * 16"
     col_base = f"(({result_coords[1]}) / 16) * 16"

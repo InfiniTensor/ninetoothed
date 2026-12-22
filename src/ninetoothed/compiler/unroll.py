@@ -8,6 +8,7 @@ from ninetoothed.compiler.effects import (
 )
 from ninetoothed.compiler.ssa_values import rewrite_references as rewrite
 from ninetoothed.compiler.ssa_values import rewrite_value
+from ninetoothed.dtype import normalize_dtype
 from ninetoothed.ir import ssa
 
 
@@ -150,6 +151,10 @@ def unroll_static_elementwise_loops(program, *, max_iterations=8, max_operations
             operation.results,
             region.operations[-1].operands,
         ):
+            # Inlining removes the typed assignment at each loop boundary.
+            if normalize_dtype(result.type.dtype) != "float32":
+                return None
+
             if not (
                 types.get(initial)
                 == argument.type

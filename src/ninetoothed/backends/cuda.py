@@ -137,7 +137,7 @@ class CudaOptimizeSchedule(OptimizeSchedule):
                     "threads": 256,
                 },
                 constraints={
-                    "dtypes": ("float16", "bfloat16"),
+                    "dtypes": ("float16",),
                     "minimum_compute_capability": "7.0",
                     "shared_memory_bytes": 2048,
                 },

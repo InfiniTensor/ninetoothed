@@ -1249,7 +1249,7 @@ def _emit_operation(op: ssa.Operation, ctx: _EmitContext) -> None:
 
 def _emit_value(name: str, ctx: _EmitContext) -> str:
     if name in ctx.tensor_buffers:
-        return _emit_element(name, _current_coords(_value_axes(name, ctx), ctx), ctx)
+        return _emit_element(name, _reduction_value_coords(name, ctx), ctx)
 
     if ctx.bindings and name in ctx.bindings:
         bound = ctx.bindings[name]
@@ -1668,12 +1668,6 @@ def _emit_linalg_dot(
     rhs_axes = _value_axes(rhs, ctx)
     result_axes = tuple(str(dim) for dim in op.results[0].type.shape)
 
-    if ctx.native_block_program and len(lhs_axes) == 2 and len(rhs_axes) == 2:
-        result = ctx.target.emit_block_dot(op, ctx, coords=coords)
-
-        if result is not None:
-            return result
-
     if ctx.block_program and len(lhs_axes) == 2 and len(rhs_axes) == 2:
         lhs_value = _emit_element(lhs, ctx.target.block_coords(lhs_axes), ctx)
         rhs_value = _emit_element(rhs, ctx.target.block_coords(rhs_axes), ctx)
@@ -1693,6 +1687,14 @@ def _emit_linalg_dot(
 
     if ctx.materialized is not None and cache_key in ctx.materialized:
         return ctx.materialized[cache_key]
+
+    if ctx.native_block_program and len(lhs_axes) == 2 and len(rhs_axes) == 2:
+        result = ctx.target.emit_block_dot(op, ctx, coords=result_coords)
+
+        if result is not None:
+            if ctx.materialized is not None:
+                ctx.materialized[cache_key] = result
+            return result
 
     local = _fresh_temp(ctx, f"{_local_symbol(op.results[0].name, ctx)}_dot")
     accumulator_dtype = _dot_accumulator_dtype(op, ctx)

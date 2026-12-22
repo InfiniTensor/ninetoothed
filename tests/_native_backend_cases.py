@@ -29,6 +29,11 @@ def _summation(x, out):
     out = ntl.sum(x, axis=1)  # noqa: F841
 
 
+def _broadcast_exp_sum(x, out):
+    total = ntl.sum(ntl.exp(x))
+    out[:, :] = total + total
+
+
 def _entropy(x, out):
     maximum = ntl.max(x, axis=1)
     numerator = ntl.exp(x - maximum[:, None])
@@ -181,6 +186,16 @@ def check_native_baseline(tmp_path, *, backend, device, extra_integer_pairs=()):
     host = torch.arange(64, dtype=torch.float32).reshape(8, 8) / 64
     x = host.to(device)
     out = torch.empty_like(x)
+    kernel = nt.make(
+        lambda a, b: (a.tile((1, -1)), b.tile((1, -1))),
+        _broadcast_exp_sum,
+        (nt.Tensor(shape=(8, 8), dtype=nt.float32),) * 2,
+        backend=backend,
+        max_num_configs=1,
+    )
+    out.fill_(-1)
+    kernel(x, out)
+    torch.testing.assert_close(out.cpu(), 2 * host.exp().sum(1, True).expand_as(host))
     kernel = nt.make(
         _loop_arrangement,
         _loop_matmul,
