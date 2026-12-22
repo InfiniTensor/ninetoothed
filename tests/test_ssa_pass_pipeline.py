@@ -85,7 +85,10 @@ class TestPipeline:
         )
         assert tuple(lowered.metadata["pass_trace"]) == (
             "ssa.canonicalize",
+            "ssa.unroll_static_elementwise",
+            "ssa.cse",
             "ssa.analyze_effects",
+            "ssa.plan_materialization",
             "ssa.select_schedule",
             "ssa.cuda.optimize_schedule",
             "ssa.decompose_linalg",
@@ -104,16 +107,18 @@ class TestPipeline:
 
     def test_schedule_sees_linalg_before_decomposition(self):
         program = _program(
-            "\ndef matmul(a, b, out):\n    out = a @ b\n",
+            "\ndef matmul(a, b, out, other):\n    p = a @ b\n    q = a @ b\n    out = p\n    other = q\n",
             (
                 TensorSpec(ndim=2, shape=("m", "k"), dtype="float32", name="a"),
                 TensorSpec(ndim=2, shape=("k", "n"), dtype="float32", name="b"),
                 TensorSpec(ndim=2, shape=("m", "n"), dtype="float32", name="out"),
+                TensorSpec(ndim=2, shape=("m", "n"), dtype="float32", name="other"),
             ),
             "matmul",
         )
         lowered = lower_for_target(program, backend=Target.CUDA)
         opcodes = tuple(_opcodes(lowered.blocks[0].operations))
+        assert opcodes.count("mem.store") == 2
         assert lowered.metadata["schedule"]["granularity"] == "blocked-linalg"
         assert lowered.metadata["linalg_decomposed"]
         assert "linalg.matmul" not in opcodes
@@ -121,6 +126,24 @@ class TestPipeline:
         assert "tensor.extract" in opcodes
         assert "arith.mul" in opcodes
         assert "arith.add" in opcodes
+
+        # A block-valued intermediate also constrains independent stores.
+        chain = _program(
+            "def chain(a, b, out, other):\n"
+            "    p = a @ a\n    out = p @ p\n    other = b @ b\n",
+            tuple(
+                TensorSpec(
+                    name=name,
+                    ndim=2,
+                    shape=("n", "n"),
+                    dtype="float16" if name == "a" else "float32",
+                )
+                for name in ("a", "b", "out", "other")
+            ),
+            "chain",
+        )
+        lowered = lower_for_target(chain, backend=Target.TRITON)
+        assert tuple(_opcodes(lowered.blocks[0].operations)).count("linalg.matmul") == 3
 
         for extent in ("8", "0"):
             program = _program(

@@ -75,6 +75,7 @@ from ninetoothed.backends.emitters.expressions import (
 from ninetoothed.compiler.effects import is_pointwise_expression
 from ninetoothed.compiler.passes import (
     Context,
+    program_facts,
     refresh_program_facts,
 )
 from ninetoothed.ir import Kernel, TensorSpec, ir_to_dict, ssa
@@ -118,6 +119,8 @@ def emit(kernel: Kernel, target: EmitterTarget) -> Artifact:
     if kernel.ssa is None:
         raise ValueError("Backend emission requires ssa.Program.")
 
+    from ninetoothed.compiler.materialization import retain_bound_plan
+
     context = Context(
         backend=target.backend,
         target=_target_context_from_snapshot(kernel.ssa.facts.get("target")),
@@ -125,7 +128,9 @@ def emit(kernel: Kernel, target: EmitterTarget) -> Artifact:
         kernel_metadata=kernel.metadata,
         tensors=kernel.tensors,
     )
-    kernel = replace(kernel, ssa=refresh_program_facts(kernel.ssa, context))
+    kernel = replace(
+        kernel, ssa=refresh_program_facts(retain_bound_plan(kernel.ssa), context)
+    )
     backend = target.backend
     block = kernel.ssa.blocks[0] if kernel.ssa.blocks else ssa.Block()
     auxiliary_bindings = _auxiliary_pointer_bindings(kernel.tensors)
@@ -184,6 +189,7 @@ def emit(kernel: Kernel, target: EmitterTarget) -> Artifact:
         },
         entrypoint=target.entrypoint(kernel.kernel_name),
         metadata=metadata,
+        execution_plans=kernel.ssa.plans,
     )
 
 
@@ -388,6 +394,14 @@ def _render_source(
         (store for store in stores if store.operands[1] == output), None
     )
     store_value_axes = _store_value_axes(primary_store, value_types)
+
+    if primary_store is not None and primary_store.attrs.get("source"):
+        # A slice may cover only the trailing axes of a sibling store.
+        for store in stores:
+            axes = _store_value_axes(store, value_types)
+            if axes and _axes_compatible_suffix(store_value_axes or (), axes):
+                store_value_axes = axes
+
     primary_atomic = None
 
     if store_value_axes is None:
@@ -431,12 +445,26 @@ def _render_source(
         and output_attrs.get("dtype_shapes")
     )
 
-    has_dot = any(op.opcode in {"linalg.dot", "linalg.matmul"} for op in walked_ops)
+    dots = {
+        op.results[0].name
+        for op in walked_ops
+        if op.opcode in {"linalg.dot", "linalg.matmul"}
+    }
+    preserve = program.metadata.get("optimization", {}).get("preserve_linalg")
+    # A terminal dot can still use coordinate-wise evaluation when scalar
+    # extraction was unsafe. Intermediate products need block values.
+    block_dot = dots and (
+        preserve
+        or any(
+            op.opcode != "mem.store" and not dots.isdisjoint(op.operands)
+            for op in walked_ops
+        )
+    )
     vector_block_program = bool(
         target.vector_value_semantics
         and split_outer_inner
         and (
-            (len(value_axes) == 2 and has_dot)
+            (len(value_axes) == 2 and block_dot)
             or (
                 program.metadata.get("schedule", {})
                 .get("block_reductions", {})
@@ -466,8 +494,8 @@ def _render_source(
         target.can_emit_native_matmul(kernel)
         and split_outer_inner
         and len(value_axes) == 2
-        and has_dot
-        and program.metadata.get("optimization", {}).get("preserve_linalg")
+        and dots
+        and preserve
     )
 
     if vector_scalar_program:
@@ -477,6 +505,11 @@ def _render_source(
         outer_index_expr = target.program_id(0)
         inner_index_expr = target.program_id(0)
     elif vector_block_program:
+        # Preserve scalar multiplication precision when a direct dot store
+        # shares a block with intermediate products.
+        if not preserve and any(store.operands[0] in dots for store in stores):
+            target = replace(target, precise_dot=True)
+
         axes = value_axes
         total = _target_index_expr(target, _product(value_axes))
         grid_total = _target_index_expr(target, _product(outer_axes))
@@ -945,6 +978,12 @@ def _render_body(
             ctx.lines.append("/* no-op */")
         return "\n".join(ctx.lines)
 
+    reuse = program_facts(ctx.program, "reduction_reuse")
+
+    if reuse.get("enabled") and (reduction_schedule or {}).get("mode") == "row-vector":
+        for result in reuse.get("results", ()):
+            _emit_value(result, ctx)
+
     for op in operations:
         if _is_top_level_effect(op):
             _emit_operation(op, ctx)
@@ -1129,15 +1168,11 @@ def _emit_operation(op: ssa.Operation, ctx: _EmitContext) -> None:
         value_name = op.operands[0]
         value = _emit_value(value_name, ctx)
         tensor = op.operands[1]
-        view_index = _store_index(op, ctx)
         info = ctx.tensor_infos.get(tensor)
 
         if op.attrs.get("source"):
-            rendered = tuple(
-                _emit_index_value(str(index), ctx)
-                for index in op.attrs.get("indices", ())
-            )
             source_axes = _source_axes(info, fallback=())
+            rendered = _indexed_store_coords(op, source_axes, ctx)
             remaining = max(0, len(source_axes) - len(rendered))
 
             if remaining:
@@ -1155,6 +1190,7 @@ def _emit_operation(op: ssa.Operation, ctx: _EmitContext) -> None:
                 ctx.target, _source_linear_index(info, rendered)
             )
         else:
+            view_index = _store_index(op, ctx)
             target_level = int(
                 op.attrs.get("target_dtype_level", _dtype_level(tensor, ctx))
             )
@@ -1189,10 +1225,23 @@ def _emit_operation(op: ssa.Operation, ctx: _EmitContext) -> None:
         indexed_store = bool(op.attrs.get("indices"))
 
         if op.attrs.get("source"):
+            base_mask = _mask_for_coords(rendered, ctx)
+            shape = _store_value_axes(op, ctx.value_types)
+            if (
+                shape is not None
+                and len(shape) < len(ctx.output_axes)
+                and ctx.reduction_schedule is None
+                and ctx.outer_index_expr != ctx.inner_index_expr
+                and _axes_compatible_suffix(shape, ctx.output_axes)
+            ):
+                # Only the first copy of a projected slice owns its writes.
+                first = f"({ctx.inner_index_expr}) < ({_product(shape)})"
+                base_mask = f"({base_mask}) & ({first})" if base_mask else first
+
             mask = _source_bounds_mask(
                 info,
                 rendered,
-                base_mask=_mask_for_coords(rendered, ctx),
+                base_mask=base_mask,
             )
         else:
             base_mask = (
@@ -1237,7 +1286,7 @@ def _emit_operation(op: ssa.Operation, ctx: _EmitContext) -> None:
 
 def _emit_value(name: str, ctx: _EmitContext) -> str:
     if name in ctx.tensor_buffers:
-        return _emit_element(name, _current_coords(_value_axes(name, ctx), ctx), ctx)
+        return _emit_element(name, _reduction_value_coords(name, ctx), ctx)
 
     if ctx.bindings and name in ctx.bindings:
         bound = ctx.bindings[name]
@@ -1519,6 +1568,9 @@ def _operation_expr(op: ssa.Operation, ctx: _EmitContext) -> str:
         tensor = op.operands[0]
         indices = tuple(_emit_index_value(operand, ctx) for operand in op.operands[1:])
 
+        if tensor not in ctx.tensor_infos:
+            return _emit_element(tensor, indices, ctx)
+
         if op.attrs.get("source"):
             return _load_source_tensor(tensor, indices, ctx)
 
@@ -1573,12 +1625,14 @@ def _operation_expr(op: ssa.Operation, ctx: _EmitContext) -> str:
         return _emit_linalg_dot(op, ctx)
 
     if opcode == "linalg.transpose":
-        value = _emit_value(op.operands[0], ctx)
-
         if ctx.block_program and len(_value_axes(op.operands[0], ctx)) == 2:
-            # The target's default transpose primitive exchanges two matrix axes.
-            return target.call("transpose", (value,))
-        return value
+            return target.call("transpose", (_emit_value(op.operands[0], ctx),))
+
+        result = op.results[0].name
+
+        return _emit_element(
+            result, _current_coords(_value_axes(result, ctx), ctx), ctx
+        )
 
     raise ValueError(f"Unsupported SSA opcode `{opcode}` for unified backend emitter.")
 
@@ -1651,12 +1705,6 @@ def _emit_linalg_dot(
     rhs_axes = _value_axes(rhs, ctx)
     result_axes = tuple(str(dim) for dim in op.results[0].type.shape)
 
-    if ctx.native_block_program and len(lhs_axes) == 2 and len(rhs_axes) == 2:
-        result = ctx.target.emit_block_dot(op, ctx, coords=coords)
-
-        if result is not None:
-            return result
-
     if ctx.block_program and len(lhs_axes) == 2 and len(rhs_axes) == 2:
         lhs_value = _emit_element(lhs, ctx.target.block_coords(lhs_axes), ctx)
         rhs_value = _emit_element(rhs, ctx.target.block_coords(rhs_axes), ctx)
@@ -1669,7 +1717,23 @@ def _emit_linalg_dot(
             "dot", tuple(_emit_value(operand, ctx) for operand in op.operands)
         )
 
-    local = f"{_local_symbol(op.results[0].name, ctx)}_dot"
+    result_coords = (
+        tuple(coords) if coords is not None else _current_coords(result_axes, ctx)
+    )
+    cache_key = ("dot", repr((op.results[0].name, result_coords, ctx.local_suffix)))
+
+    if ctx.materialized is not None and cache_key in ctx.materialized:
+        return ctx.materialized[cache_key]
+
+    if ctx.native_block_program and len(lhs_axes) == 2 and len(rhs_axes) == 2:
+        result = ctx.target.emit_block_dot(op, ctx, coords=result_coords)
+
+        if result is not None:
+            if ctx.materialized is not None:
+                ctx.materialized[cache_key] = result
+            return result
+
+    local = _fresh_temp(ctx, f"{_local_symbol(op.results[0].name, ctx)}_dot")
     accumulator_dtype = _dot_accumulator_dtype(op, ctx)
     acc_type = ssa.Type(kind="scalar", dtype=accumulator_dtype)
     init = ctx.target.literal(0.0)
@@ -1688,16 +1752,13 @@ def _emit_linalg_dot(
         acc_expr = local
 
     k_extent = lhs_axes[-1]
-    loop_var = f"{local}_k"
+    loop_var = _fresh_temp(ctx, f"{local}_k")
     ctx.lines.append(ctx.target.loop_header(loop_var, "0", k_extent, "1"))
     body_lines: list[str] = []
     body = ctx.child(
         lines=body_lines,
         memo=dict(ctx.memo),
         local_suffix=_nested_local_suffix(ctx, local),
-    )
-    result_coords = (
-        tuple(coords) if coords is not None else _current_coords(result_axes, ctx)
     )
     lhs_coords, rhs_coords = _dot_operand_coords(
         lhs_axes, rhs_axes, result_coords, loop_var
@@ -1725,6 +1786,9 @@ def _emit_linalg_dot(
 
     if ctx.target.c_style_syntax:
         ctx.lines.append("}")
+
+    if ctx.materialized is not None:
+        ctx.materialized[cache_key] = acc_expr
     return acc_expr
 
 
@@ -1897,6 +1961,8 @@ def _emit_element(name: str, coords: tuple[str, ...], ctx: _EmitContext) -> str:
         return _emit_element(op.operands[0], _view_base_coords(op, coords, ctx), ctx)
 
     if op.opcode == "linalg.transpose":
+        if ctx.block_program and len(coords) == 2:
+            return _emit_value(name, ctx)
         return _emit_element(op.operands[0], tuple(reversed(coords)), ctx)
 
     if op.opcode == "tensor.cast":
@@ -2499,6 +2565,18 @@ def _dtype_source(name: str, ctx: _EmitContext) -> _ValueType:
     return _ValueType(dtype=None, sample=witness)
 
 
+def _masked_reduction_term(term, mask, init, result_type, ctx):
+    # Vendor BF16 wrappers have ambiguous implicit conversions with FP32 zeros.
+    if ctx.target.c_style_syntax and result_type.dtype is not None:
+        term = ctx.target.cast(result_type.dtype, term)
+        init = ctx.target.cast(result_type.dtype, init)
+
+    if mask is None:
+        return term
+
+    return ctx.target.where(mask, term, init)
+
+
 def _serial_reduction_init(
     op: ssa.Operation, result_type: ssa.Type, ctx: _EmitContext, shape: str
 ) -> tuple[ssa.Type, str]:
@@ -2515,6 +2593,9 @@ def _serial_reduction_init(
         )
 
     init = _reduction_identity(operator, result_type, ctx.target)
+
+    if ctx.target.c_style_syntax:
+        init = ctx.target.cast(result_type.dtype, init)
 
     return result_type, init
 
@@ -2622,8 +2703,7 @@ def _emit_reduce_element(
     term = _emit_element(operand, operand_coords, body)
     mask = _reduction_input_mask(operand, operand_coords, body)
 
-    if mask is not None:
-        term = ctx.target.where(mask, term, init)
+    term = _masked_reduction_term(term, mask, init, result_type, ctx)
 
     body_lines.append(
         _assign_scalar(
@@ -3185,8 +3265,7 @@ def _emit_reduce(local: str, op: ssa.Operation, ctx: _EmitContext) -> str:
         op.operands[0], _reduction_value_coords(op.operands[0], inner), inner
     )
 
-    if mask is not None:
-        term = ctx.target.where(mask, term, init)
+    term = _masked_reduction_term(term, mask, init, result_type, ctx)
 
     update = ctx.target.reduce_update_typed(operator, acc_expr, term, result_type.dtype)
     inner_lines.append(
@@ -3634,14 +3713,19 @@ def _emit_scf_if_results(op: ssa.Operation, ctx: _EmitContext) -> None:
 def _scf_if_expr(op: ssa.Operation, ctx: _EmitContext) -> str:
     condition = _emit_value(op.operands[0], ctx)
 
-    if len(op.regions) == 1:
-        then_value = _region_yield(op.regions[0], ctx)
+    then_value = _region_yield(op.regions[0], ctx)
+    else_value = (
+        _region_yield(op.regions[1], ctx)
+        if len(op.regions) > 1
+        else ctx.target.literal(0.0)
+    )
+    # C++ cannot choose between a promoted expression and a half load
+    # when both implicit conversions are available.
+    dtype = op.results[0].type.dtype
 
-        return ctx.target.where(condition, then_value, ctx.target.literal(0.0))
-
-    then_region, else_region = op.regions[:2]
-    then_value = _region_yield(then_region, ctx)
-    else_value = _region_yield(else_region, ctx)
+    if ctx.target.c_style_syntax and dtype:
+        then_value = ctx.target.cast(dtype, then_value)
+        else_value = ctx.target.cast(dtype, else_value)
 
     return ctx.target.where(condition, then_value, else_value)
 
@@ -3730,7 +3814,7 @@ def _region_yield(
     child = ctx.child(
         lines=lines,
         memo=dict(ctx.memo),
-        local_suffix=_nested_local_suffix(ctx, f"expr_{region.name}"),
+        local_suffix=_nested_local_suffix(ctx, _fresh_temp(ctx, f"expr_{region.name}")),
     )
     yielded = None
 
@@ -4404,10 +4488,11 @@ def _fresh_temp(ctx: _EmitContext, prefix: str) -> str:
     if ctx.temp_counter is None:
         ctx.temp_counter = [0]
 
-    value = ctx.temp_counter[0]
-    ctx.temp_counter[0] += 1
-
-    return f"{prefix}_{value}"
+    while True:
+        name = f"{prefix}_{ctx.temp_counter[0]}"
+        ctx.temp_counter[0] += 1
+        if name not in ctx.parameter_names:
+            return name
 
 
 def _default_tensor_index(name: str, ctx: _EmitContext) -> str:
@@ -4428,16 +4513,37 @@ def _default_tensor_index(name: str, ctx: _EmitContext) -> str:
     return _linearized_index(coords, axes) if coords else ctx.index_expr
 
 
-def _store_index(op: ssa.Operation, ctx: _EmitContext) -> str:
+def _indexed_store_coords(op, axes, ctx):
+    """Place explicit indices on their original axes and advance full slices."""
     indices = op.attrs.get("indices", ())
 
     if isinstance(indices, str):
         indices = (indices,)
 
-    if indices:
-        rendered = tuple(_emit_index_value(str(index), ctx) for index in indices)
+    rendered = tuple(_emit_index_value(str(index), ctx) for index in indices)
+    shape = tuple(map(str, op.attrs.get("target_shape", ())))
 
-        return _linearized_index(rendered, _value_axes(op.operands[1], ctx))
+    if not shape or len(rendered) + len(shape) != len(axes):
+        return rendered
+
+    positions = re.findall(r"_index_(\d+)", op.attrs.get("subscript", ""))
+
+    if len(positions) != len(rendered):
+        return rendered
+
+    coords = list(_current_coords(shape, ctx))
+
+    for position, value in zip(positions, rendered):
+        coords.insert(int(position), value)
+
+    return tuple(coords)
+
+
+def _store_index(op: ssa.Operation, ctx: _EmitContext) -> str:
+    if op.attrs.get("indices"):
+        axes = _value_axes(op.operands[1], ctx)
+
+        return _linearized_index(_indexed_store_coords(op, axes, ctx), axes)
 
     if ctx.vector_program:
         axes = _value_axes(op.operands[1], ctx)
@@ -4772,7 +4878,9 @@ def _store_value_axes(
     if store is None:
         return None
 
-    if not store.attrs.get("source") and "target_shape" in store.attrs:
+    # The verified slice defines the iteration domain even for a broadcast
+    # through .source, whose axes can differ from the reduction input.
+    if "target_shape" in store.attrs:
         return tuple(str(dim) for dim in store.attrs.get("target_shape", ()))
 
     if store.operands:

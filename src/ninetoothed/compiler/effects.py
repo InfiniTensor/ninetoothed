@@ -26,6 +26,19 @@ _POINTWISE_CALLS = frozenset(
 )
 
 
+def is_full_tile(type_):
+    """Whether tile coordinates identify the same elements as source coordinates."""
+    attrs = type_.attrs
+    return (
+        not attrs.get("custom_tiling")
+        and attrs.get("jagged_dim") is None
+        and set(attrs.get("layout_operations", ())) <= {"tile"}
+        and all(str(dim) == "1" for dim in attrs.get("view_shape", ()))
+        and tuple(map(str, attrs.get("source_shape", type_.shape)))
+        == tuple(map(str, type_.shape))
+    )
+
+
 def broadcast_view_parts(operation):
     """Recognize full slices and inserted singleton axes without reindexing."""
     if operation.opcode != "tensor.view":
@@ -72,3 +85,50 @@ def pure_expression(operation):
             "index.offset",
         }
     )
+
+
+def walk_operations(operations):
+    for operation in operations:
+        yield operation
+
+        for region in operation.regions:
+            yield from walk_operations(region.operations)
+
+
+def identity_sensitive_values(program):
+    # A later write can distinguish otherwise identical producers.
+    protected = {value.name for value in program.outputs}
+    views = []
+
+    for block in program.blocks:
+        for op in walk_operations(block.operations):
+            if op.opcode in {"mem.store", "mem.data_ptr"}:
+                protected.add(op.operands[-1])
+            elif op.opcode in {"tensor.view", "tensor.extract", "linalg.transpose"}:
+                views.append((op.results[0].name, op.operands[0]))
+
+    # Walk uses before definitions so nested writable views protect their bases.
+    for view, base in reversed(views):
+        if view in protected:
+            protected.add(base)
+    return protected
+
+
+def operation_value_references(operation):
+    """List explicit SSA uses, including value-bearing operation attributes."""
+    result = list(operation.operands)
+
+    for key in (
+        "indices",
+        "shape_values",
+        "dtype_ref",
+        "dtype_source",
+        "dtype_operand",
+        "preserve_dtype",
+    ):
+        values = operation.attrs.get(key, ())
+        values = (values,) if isinstance(values, str) else values
+
+        if isinstance(values, (tuple, list)):
+            result.extend(value for value in values if isinstance(value, str))
+    return tuple(result)

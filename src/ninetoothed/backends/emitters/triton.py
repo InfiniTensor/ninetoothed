@@ -180,6 +180,14 @@ class TritonTarget(EmitterTarget):
             coercions[source] = destination
 
         if not coercions:
+            # A dot accumulator can feed another dot alongside a narrower input.
+            dtypes = {
+                common.normalize_dtype(context.value_types[name].dtype)
+                for name in operation.operands[:2]
+                if name in context.value_types
+            }
+            if len(dtypes) > 1 and dtypes <= {"float16", "bfloat16", "float32"}:
+                return tuple(self.cast("float32", arg) for arg in args)
             return args
 
         result = []
@@ -243,7 +251,8 @@ class TritonTarget(EmitterTarget):
             return f"tl.load({args[0]})"
 
         if name == "block_dot" and len(args) == 2:
-            return f"tl.dot({args[0]}, {args[1]})"
+            precision = ", input_precision='ieee'" if self.precise_dot else ""
+            return f"tl.dot({args[0]}, {args[1]}{precision})"
 
         if name == "expm1":
             return f"({self.call('exp', args)} - 1.0)"

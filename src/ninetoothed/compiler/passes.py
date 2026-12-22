@@ -16,14 +16,24 @@ The pass registry is the public control point for default pipelines, custom
 pipelines, and deterministic target schedule selection.
 """
 
+from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Mapping
 
 from ninetoothed.backends.core import Target, normalize_target
 from ninetoothed.compiler.canonicalize import canonicalize_dtype_expressions
+from ninetoothed.compiler.cse import eliminate_common_subexpressions
+from ninetoothed.compiler.effects import (
+    is_full_tile,
+    is_pointwise_expression,
+    operation_value_references,
+    walk_operations,
+)
 from ninetoothed.compiler.layout import LayoutTransfer, analyze_layout_transfer
+from ninetoothed.compiler.reduction_geometry import prove_unit_parallel_reductions
 from ninetoothed.compiler.reductions import analyze_reductions
+from ninetoothed.compiler.ssa_values import program_structure
 from ninetoothed.dtype import normalize_dtype
 from ninetoothed.errors import LoweringError
 from ninetoothed.ir import ssa
@@ -89,6 +99,8 @@ class ScheduleCandidate:
 
 class Pass:
     """Base class for semantics-preserving SSA transforms."""
+
+    preserves_stage_plan = False
 
     name = "ssa.pass"
     category = HARDWARE_INDEPENDENT
@@ -238,12 +250,51 @@ class Pipeline:
         self.registry = registry
 
     def run(self, program: ssa.Program, context: Context) -> ssa.Program:
-        current = ssa.verify_program(program)
+        from ninetoothed.compiler.materialization import retain_bound_plan
+
+        selected = {pass_.name for pass_ in self.passes}
+
+        for name, key in (
+            (CommonSubexpressionElimination.name, "cse"),
+            (UnrollStaticElementwiseLoops.name, "static_unroll"),
+            (PlanMaterialization.name, "materialization"),
+        ):
+            enabled = name in context.pass_options and _reuse_pass_enabled(
+                context, name
+            )
+
+            if enabled and name not in selected:
+                raise ValueError(
+                    f"Explicitly enabled SSA pass `{name}` is missing from the pipeline."
+                )
+
+            if name not in selected and (
+                key in program.metadata or key in program.plans
+            ):
+                program = _with_metadata(program, **{key: {"enabled": False}})
+
+                if key in program.plans:
+                    plans = dict(program.plans)
+                    del plans[key]
+                    program = replace(program, plans=plans)
+
+        current = ssa.verify_program(retain_bound_plan(program))
         current = _with_metadata(current, pipeline_selection=self._pipeline_metadata())
 
         for pass_ in self.passes:
             current = refresh_program_facts(current, context)
             current = pass_.run(current, context)
+
+            if pass_.preserves_stage_plan:
+                plan = current.plans.get("materialization")
+
+                if plan is not None:
+                    current = replace(
+                        current,
+                        plans={**current.plans, "materialization": plan.bind(current)},
+                    )
+
+            current = retain_bound_plan(current)
             ssa.verify_program(current)
             current = _with_metadata(
                 current,
@@ -302,19 +353,126 @@ class Canonicalize(Pass):
         )
 
 
+class UnrollStaticElementwiseLoops(Pass):
+    """Expand small typed pure loops in their original arithmetic order."""
+
+    name = "ssa.unroll_static_elementwise"
+    category = HARDWARE_INDEPENDENT
+    phase = "canonicalization"
+
+    def run(self, program: ssa.Program, context: Context) -> ssa.Program:
+        enabled = _reuse_pass_enabled(context, self.name)
+        expanded = ()
+
+        if enabled:
+            from ninetoothed.compiler.unroll import unroll_static_elementwise_loops
+
+            program, expanded = unroll_static_elementwise_loops(program)
+        return _with_metadata(
+            program, static_unroll={"enabled": enabled, "expanded": expanded}
+        )
+
+
+class CommonSubexpressionElimination(Pass):
+    """Reuse identical expressions within one effect-free block segment."""
+
+    name = "ssa.cse"
+    category = HARDWARE_INDEPENDENT
+    phase = "canonicalization"
+
+    def run(self, program: ssa.Program, context: Context) -> ssa.Program:
+        enabled = _reuse_pass_enabled(context, self.name)
+        eliminated = ()
+
+        if enabled:
+            program, eliminated = eliminate_common_subexpressions(program)
+
+        return _with_metadata(
+            program,
+            cse={"enabled": enabled, "eliminated": eliminated},
+        )
+
+
+class PlanMaterialization(Pass):
+    """Plan storage boundaries for reused expensive tensor producer graphs."""
+
+    name = "ssa.plan_materialization"
+    category = HARDWARE_INDEPENDENT
+    phase = "canonicalization"
+
+    def run(self, program: ssa.Program, context: Context) -> ssa.Program:
+        from ninetoothed.backends import default_registry
+        from ninetoothed.compiler.materialization import select_materialization
+
+        policy = default_registry().get(context.backend).materialization_policy
+        if policy is None:
+            raise ValueError(f"{context.backend.value} cannot execute SSA stages.")
+
+        options = _reuse_options(context, self.name)
+        explicit = options.get("enabled")
+        # Explicit opt-in bypasses the launch threshold, never the memory budget.
+        policy = replace(
+            policy,
+            min_saved_work=options.get(
+                "min_saved_work", 0 if explicit else policy.min_saved_work
+            ),
+            max_scratch_bytes=options.get(
+                "max_scratch_bytes", policy.max_scratch_bytes
+            ),
+        )
+        if explicit is False:
+            plan, diagnostic = None, {"reason": "disabled"}
+        else:
+            plan, diagnostic = select_materialization(program, policy)
+
+        program = replace(program, plans={**program.plans, "materialization": plan})
+        return _with_metadata(
+            program,
+            materialization={
+                "enabled": explicit is not False,
+                "explicitly_enabled": explicit is True,
+                "selected": plan is not None,
+                "minimum_saved_work": policy.min_saved_work,
+                **diagnostic,
+                **(plan.metadata() if plan else {}),
+            },
+        )
+
+
+def _reuse_options(context, name):
+    # Only inherit applicable defaults. Explicit pass options remain strict.
+    defaults = context.pass_options.get("*", {})
+    options = {"enabled": defaults["enabled"]} if "enabled" in defaults else {}
+    options.update(context.pass_options.get(name, {}))
+
+    allowed = {"enabled"}
+    if name == PlanMaterialization.name:
+        allowed.update(("min_saved_work", "max_scratch_bytes"))
+    if not isinstance(options.get("enabled", True), bool):
+        raise ValueError(f"SSA pass `{name}` requires a boolean `enabled` option.")
+    if set(options) - allowed:
+        raise ValueError(f"Invalid options for SSA pass `{name}`: {options!r}.")
+    return options
+
+
+def _reuse_pass_enabled(context, name):
+    return _reuse_options(context, name).get("enabled", True)
+
+
 def program_facts(program, name):
     """Read a fact only from the SSA snapshot that established it."""
     facts = program.facts
 
-    if facts.get("structure") != (program.inputs, program.outputs, program.blocks):
+    if facts.get("structure") != program_structure(program):
         return {}
     return facts.get(name, {})
 
 
 def _facts_are_current(program, context):
     return (
-        program.facts.get("structure")
-        == (program.inputs, program.outputs, program.blocks)
+        program.facts.get("structure") == program_structure(program)
+        and program.facts.get("reuse_enabled", False)
+        == bool(program.metadata.get("cse", {}).get("enabled", False))
         and program.facts.get("tensors") == context.tensors
         and program.facts.get("target") == context.resolved_target.as_metadata()
     )
@@ -459,6 +617,12 @@ class AnalyzeEffects(Pass):
         if _facts_are_current(program, context):
             return program
 
+        reuse_enabled = bool(program.metadata.get("cse", {}).get("enabled", False))
+        reuse = {
+            "enabled": reuse_enabled,
+            "results": prove_unit_parallel_reductions(program) if reuse_enabled else (),
+        }
+        program = _with_metadata(program, reduction_reuse=reuse)
         opcodes = tuple(_iter_opcodes(program))
         stores = sum(1 for opcode in opcodes if opcode == "mem.store")
         reductions = sum(1 for opcode in opcodes if opcode.startswith("reduce."))
@@ -494,16 +658,20 @@ class AnalyzeEffects(Pass):
         return replace(
             program,
             facts={
-                "structure": (program.inputs, program.outputs, program.blocks),
+                "structure": program_structure(program),
                 "tensors": context.tensors,
                 "target": context.resolved_target.as_metadata(),
                 "analysis": program.metadata["analysis"],
+                "reduction_reuse": reuse,
+                "reuse_enabled": reuse_enabled,
             },
         )
 
 
 class DecomposeLinalg(Pass):
     """Lower high-level linalg ops into index/extract/store SSA operations."""
+
+    preserves_stage_plan = True
 
     name = "ssa.decompose_linalg"
     category = HARDWARE_INDEPENDENT
@@ -519,7 +687,11 @@ class DecomposeLinalg(Pass):
             optimization["preserve_linalg"] = True
             program = _with_metadata(program, optimization=optimization)
 
-        if optimization.get("preserve_linalg"):
+        producers = (
+            {} if optimization.get("preserve_linalg") else _decomposable_stores(program)
+        )
+
+        if not producers:
             return _with_metadata(
                 program,
                 linalg_decomposed=False,
@@ -528,8 +700,10 @@ class DecomposeLinalg(Pass):
             )
 
         value_types = _program_value_types(program)
+        existing_names = set(value_types)
         blocks = tuple(
-            _decompose_linalg_block(block, value_types) for block in program.blocks
+            _decompose_linalg_block(block, value_types, producers, existing_names)
+            for block in program.blocks
         )
 
         return _replace_program(
@@ -774,11 +948,26 @@ class ValidateTargetCapabilities(Pass):
 
 
 def create_default_registry() -> Registry:
+    from ninetoothed.backends import default_registry
     from ninetoothed.compiler.row_reductions import GroupReductionRows
 
     registry = Registry()
     registry.register(Canonicalize, tags=("generic", "required"))
+    registry.register(UnrollStaticElementwiseLoops, tags=("generic", "unroll"))
+    registry.register(CommonSubexpressionElimination, tags=("generic", "reuse"))
     registry.register(AnalyzeEffects, tags=("generic", "analysis", "required"))
+    backends = default_registry()
+    staged = tuple(
+        target
+        for target in Target
+        if backends.get(target).materialization_policy is not None
+    )
+    if staged:
+        registry.register(
+            PlanMaterialization,
+            supported_backends=staged,
+            tags=("generic", "materialization"),
+        )
     registry.register(SelectSchedule, tags=("schedule",))
     registry.register(GroupReductionRows, tags=("schedule", "reduction"))
     _register_backend_passes(registry)
@@ -1388,73 +1577,80 @@ def _map_operation(operation: ssa.Operation, fn) -> ssa.Operation:
     return fn(operation)
 
 
+def _decomposable_stores(program: ssa.Program) -> dict[str, ssa.Operation]:
+    # Scalar extraction uses storage coordinates and the stored element type.
+    # Computed operands and indexed destinations need their own coordinate maps.
+    inputs = {value.name for value in program.inputs}
+    whole = {value.name for value in program.inputs if is_full_tile(value.type)}
+    pointwise = {}
+    uses = Counter(value.name for value in program.outputs)
+    dots = set()
+
+    for block in program.blocks:
+        for op in walk_operations(block.operations):
+            uses.update(operation_value_references(op))
+
+            if op.opcode in {"linalg.matmul", "linalg.dot"}:
+                dots.add(op.results[0].name)
+
+    producers = {}
+
+    for block in program.blocks:
+        stores = Counter(
+            op.operands[0]
+            for op in block.operations
+            if op.opcode == "mem.store"
+            and op.operands[1] in inputs
+            and not op.attrs.get("indices")
+            and (not op.attrs.get("source") or op.operands[1] in whole)
+        )
+
+        for op in block.operations:
+            if whole == inputs and is_pointwise_expression(op):
+                for value in op.results:
+                    pointwise[value.name] = normalize_dtype(value.type.dtype)
+
+            if (
+                op.opcode in {"linalg.transpose", "linalg.matmul", "linalg.dot"}
+                and len(op.results) == 1
+                and not op.regions
+                and stores[op.results[0].name] == uses[op.results[0].name] > 0
+            ):
+                result = op.results[0]
+                # An intermediate must not round to a narrower storage type.
+                dtype = normalize_dtype(result.type.dtype)
+                if all(
+                    name in inputs
+                    or (name in pointwise and dtype and pointwise[name] == dtype)
+                    for name in op.operands
+                ):
+                    producers[result.name] = op
+
+    # A surviving dot requires block coordinates throughout the kernel.
+    return producers if dots.issubset(producers) else {}
+
+
 def _decompose_linalg_block(
     block: ssa.Block,
-    parent_value_types: Mapping[str, ssa.Type],
+    value_types: Mapping[str, ssa.Type],
+    producers: Mapping[str, ssa.Operation],
+    existing_names: set[str],
 ) -> ssa.Block:
-    value_types = dict(parent_value_types)
-    value_types.update({arg.name: arg.type for arg in block.args})
-
-    for operation in block.operations:
-        value_types.update({result.name: result.type for result in operation.results})
-
-    existing_names = {
-        value.name for operation in block.operations for value in operation.results
-    } | {arg.name for arg in block.args}
     temp_index = _next_temp_index(existing_names)
-    transposes = {
-        operation.results[0].name: operation
-        for operation in block.operations
-        if operation.opcode == "linalg.transpose"
-        and len(operation.operands) == 1
-        and len(operation.results) == 1
-        and not operation.regions
-    }
-    consumed_transposes = {
-        operation.operands[0]
-        for operation in block.operations
-        if operation.opcode == "mem.store"
-        and operation.operands
-        and operation.operands[0] in transposes
-    }
-    matmuls = {
-        operation.results[0].name: operation
-        for operation in block.operations
-        if operation.opcode in {"linalg.matmul", "linalg.dot"}
-        and len(operation.operands) == 2
-        and len(operation.results) == 1
-        and not operation.regions
-    }
-    consumed_matmuls = {
-        operation.operands[0]
-        for operation in block.operations
-        if operation.opcode == "mem.store"
-        and operation.operands
-        and operation.operands[0] in matmuls
-    }
     operations: list[ssa.Operation] = []
 
     for operation in block.operations:
-        if (
-            operation.opcode == "linalg.transpose"
-            and operation.results
-            and operation.results[0].name in consumed_transposes
-        ):
+        if operation.results and operation.results[0].name in producers:
             continue
 
-        if (
-            operation.opcode in {"linalg.matmul", "linalg.dot"}
-            and operation.results
-            and operation.results[0].name in consumed_matmuls
-        ):
-            continue
+        producer = (
+            producers.get(operation.operands[0])
+            if operation.opcode == "mem.store"
+            else None
+        )
 
-        if (
-            operation.opcode == "mem.store"
-            and operation.operands
-            and operation.operands[0] in transposes
-        ):
-            transpose = transposes[operation.operands[0]]
+        if producer is not None and producer.opcode == "linalg.transpose":
+            transpose = producer
             source = transpose.operands[0]
             output = operation.operands[1]
             col, temp_index = _fresh_value(
@@ -1504,15 +1700,10 @@ def _decompose_linalg_block(
             )
             continue
 
-        if (
-            operation.opcode == "mem.store"
-            and operation.operands
-            and operation.operands[0] in matmuls
-        ):
-            matmul = matmuls[operation.operands[0]]
+        if producer is not None:
             operations.extend(
                 _decompose_matmul_store(
-                    matmul,
+                    producer,
                     operation,
                     value_types,
                     existing_names,
@@ -1522,18 +1713,7 @@ def _decompose_linalg_block(
             temp_index = _next_temp_index(existing_names)
             continue
 
-        regions = tuple(
-            _decompose_linalg_block(region, value_types) for region in operation.regions
-        )
-        operations.append(
-            ssa.Operation(
-                opcode=operation.opcode,
-                operands=operation.operands,
-                results=operation.results,
-                attrs=operation.attrs,
-                regions=regions,
-            )
-        )
+        operations.append(operation)
     return ssa.Block(name=block.name, args=block.args, operations=tuple(operations))
 
 
@@ -1548,7 +1728,7 @@ def _decompose_matmul_store(
     output = store.operands[1]
     m, n, k = _infer_matmul_symbols(matmul, lhs, rhs, output, value_types)
     output_type = value_types.get(output, matmul.results[0].type)
-    scalar_type = _scalar_type(output_type)
+    scalar_type = _scalar_type(matmul.results[0].type)
 
     row, temp_index = _fresh_value(existing_names, temp_index, ssa.Type(kind="index"))
     col, temp_index = _fresh_value(existing_names, temp_index, ssa.Type(kind="index"))
@@ -1559,14 +1739,43 @@ def _decompose_matmul_store(
         existing_names, temp_index, ssa.Type(kind="scalar", dtype="int64")
     )
     acc_init, temp_index = _fresh_value(existing_names, temp_index, scalar_type)
-    kk = ssa.Value(name="%kk", type=ssa.Type(kind="index"))
-    acc_iter = ssa.Value(name="%acc_iter", type=scalar_type)
-    lhs_value, temp_index = _fresh_value(
-        existing_names, temp_index, _scalar_type(value_types.get(lhs, output_type))
-    )
-    rhs_value, temp_index = _fresh_value(
-        existing_names, temp_index, _scalar_type(value_types.get(rhs, output_type))
-    )
+    kk, temp_index = _fresh_value(existing_names, temp_index, ssa.Type(kind="index"))
+    acc_iter, temp_index = _fresh_value(existing_names, temp_index, scalar_type)
+    loads = []
+    factors = []
+
+    for name, side, indices in (
+        (lhs, "lhs", (row.name, kk.name)),
+        (rhs, "rhs", (kk.name, col.name)),
+    ):
+        type_ = _scalar_type(value_types.get(name, output_type))
+        value, temp_index = _fresh_value(existing_names, temp_index, type_)
+        loads.append(
+            ssa.Operation(
+                opcode="tensor.extract",
+                operands=(name, *indices),
+                results=(value,),
+                attrs={"decomposition": "matmul", "operand": side},
+            )
+        )
+        # Scalar decomposition must multiply in the dot accumulator type.
+
+        if scalar_type.dtype and normalize_dtype(type_.dtype) != normalize_dtype(
+            scalar_type.dtype
+        ):
+            cast, temp_index = _fresh_value(existing_names, temp_index, scalar_type)
+            loads.append(
+                ssa.Operation(
+                    opcode="tensor.cast",
+                    operands=(value.name,),
+                    results=(cast,),
+                    attrs={"dtype": scalar_type.dtype},
+                )
+            )
+            value = cast
+
+        factors.append(value.name)
+
     product, temp_index = _fresh_value(existing_names, temp_index, scalar_type)
     acc_next, temp_index = _fresh_value(existing_names, temp_index, scalar_type)
     acc_result, temp_index = _fresh_value(existing_names, temp_index, scalar_type)
@@ -1609,21 +1818,10 @@ def _decompose_matmul_store(
                 name="matmul_k",
                 args=(kk, acc_iter),
                 operations=(
-                    ssa.Operation(
-                        opcode="tensor.extract",
-                        operands=(lhs, row.name, kk.name),
-                        results=(lhs_value,),
-                        attrs={"decomposition": "matmul", "operand": "lhs"},
-                    ),
-                    ssa.Operation(
-                        opcode="tensor.extract",
-                        operands=(rhs, kk.name, col.name),
-                        results=(rhs_value,),
-                        attrs={"decomposition": "matmul", "operand": "rhs"},
-                    ),
+                    *loads,
                     ssa.Operation(
                         opcode="arith.mul",
-                        operands=(lhs_value.name, rhs_value.name),
+                        operands=tuple(factors),
                         results=(product,),
                         attrs={"decomposition": "matmul"},
                     ),

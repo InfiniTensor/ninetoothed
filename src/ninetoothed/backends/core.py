@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, Mapping, MutableMapping
 
 from ninetoothed.ir import Kernel
+from ninetoothed.ir.frozen import freeze
 
 
 class Target(str, Enum):
@@ -48,6 +49,13 @@ class Artifact:
     entrypoint: str | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
+    execution_plans: Mapping[str, Any] = field(
+        default_factory=dict, compare=False, repr=False, metadata={"serialize": False}
+    )
+
+    def __post_init__(self):
+        object.__setattr__(self, "execution_plans", freeze(self.execution_plans))
+
     @property
     def primary_source_name(self) -> str:
         return next(iter(self.sources))
@@ -87,6 +95,7 @@ class Backend:
 
     name: Target | str
     capability: Capability
+    materialization_policy = None
     supported_options: frozenset[str] = frozenset()
 
     def normalize_options(self, options: Mapping[str, Any]) -> Mapping[str, Any]:

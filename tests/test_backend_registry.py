@@ -1,4 +1,5 @@
 import json
+import re
 from dataclasses import replace
 
 import pytest
@@ -233,15 +234,15 @@ class TestRegistry:
         assert "half* __restrict__ out" in artifact.primary_source
 
     def test_linalg_matmul_is_decomposed_before_backend_emission(self):
-        expected_fragments = {
-            "triton": "for v10_i in range(0, k, 1):",
-            "cuda": "for (int64_t v10_i = 0; v10_i < k; v10_i += 1)",
-            "tilelang": "T.serial(k)",
+        expected_loops = {
+            "triton": r"for \w+ in range\(0, k, 1\):",
+            "cuda": r"for \(int64_t (\w+) = 0; \1 < k; \1 \+= 1\)",
+            "tilelang": r"T\.serial\(k\)",
         }
 
-        for backend, fragment in expected_fragments.items():
+        for backend, loop in expected_loops.items():
             artifact = emit(_matmul_kernel(), backend)
-            assert fragment in artifact.primary_source
+            assert re.search(loop, artifact.primary_source)
             assert "linalg.matmul" not in artifact.primary_source
 
     def test_cuda_exposes_only_materialized_wmma_schedule(self):

@@ -25,6 +25,15 @@ def _minimum(x, out):
     out = ntl.min(x, axis=1)  # noqa: F841
 
 
+def _summation(x, out):
+    out = ntl.sum(x, axis=1)  # noqa: F841
+
+
+def _broadcast_exp_sum(x, out):
+    total = ntl.sum(ntl.exp(x))
+    out[:, :] = total + total
+
+
 def _entropy(x, out):
     maximum = ntl.max(x, axis=1)
     numerator = ntl.exp(x - maximum[:, None])
@@ -116,25 +125,41 @@ def check_native_baseline(tmp_path, *, backend, device, extra_integer_pairs=()):
             torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
             assert storage[0].item() == storage[-1].item() == -123
 
-    host = torch.tensor([[2**55 + 1, 2**55 + 3], [-(2**55) - 3, -(2**55) - 1]])
-    x = host.to(device)
-    out = torch.empty(2, dtype=torch.int64).to(device)
-
-    for application, expected in (
-        (_maximum, host.amax(1)),
-        (_minimum, host.amin(1)),
+    for dtype, low, high in (
+        (torch.int64, 2**55 + 1, 2**55 + 3),
+        (torch.bfloat16, 2**55, 2**56),
     ):
-        kernel = nt.make(
-            _row_arrangement,
-            application,
-            (nt.Tensor(2), nt.Tensor(1)),
-            backend=backend,
-            max_num_configs=1,
-        )
-        kernel(x, out)
-        runtime.synchronize()
-        torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+        host = torch.tensor([[low, high], [-high, -low]], dtype=dtype)
+        x = host.to(device)
+        out = torch.empty(2, dtype=dtype).to(device)
 
+        for application, expected in (
+            (_maximum, host.amax(1)),
+            (_minimum, host.amin(1)),
+        ):
+            kernel = nt.make(
+                _row_arrangement,
+                application,
+                (nt.Tensor(2), nt.Tensor(1)),
+                backend=backend,
+                max_num_configs=1,
+            )
+            kernel(x, out)
+            runtime.synchronize()
+            torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+    host = torch.ones(2, 258, dtype=torch.bfloat16)
+    out = torch.empty(2, dtype=torch.bfloat16).to(device)
+    kernel = nt.make(
+        _row_arrangement,
+        _summation,
+        (nt.Tensor(2), nt.Tensor(1)),
+        backend=backend,
+        max_num_configs=1,
+    )
+    kernel(host.to(device), out)
+    runtime.synchronize()
+    torch.testing.assert_close(out.cpu(), host.sum(1), rtol=0, atol=0)
     base = torch.arange(256, dtype=torch.float32).reshape(8, 32)[:7, :30] / 32
     host = base[:, 1:30:2]
     kernel = nt.make(
@@ -162,6 +187,16 @@ def check_native_baseline(tmp_path, *, backend, device, extra_integer_pairs=()):
     host = torch.arange(64, dtype=torch.float32).reshape(8, 8) / 64
     x = host.to(device)
     out = torch.empty_like(x)
+    kernel = nt.make(
+        lambda a, b: (a.tile((1, -1)), b.tile((1, -1))),
+        _broadcast_exp_sum,
+        (nt.Tensor(shape=(8, 8), dtype=nt.float32),) * 2,
+        backend=backend,
+        max_num_configs=1,
+    )
+    out.fill_(-1)
+    kernel(x, out)
+    torch.testing.assert_close(out.cpu(), 2 * host.exp().sum(1, True).expand_as(host))
     kernel = nt.make(
         _loop_arrangement,
         _loop_matmul,
