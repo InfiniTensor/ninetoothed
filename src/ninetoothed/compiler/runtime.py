@@ -875,6 +875,7 @@ class _PreparedRuntimeLaunch:
     invoker: Callable[[Any, tuple, dict], Any]
     invocation_plan: Callable[[tuple, tuple, dict], Any] | None = None
     cache_token: object | None = None
+    structural_reusable: bool = False
 
     @property
     def cacheable(self) -> bool:
@@ -905,6 +906,110 @@ _VERIFIED_RUNTIME_CALL_CACHE_SIZE = 8
 
 def _runtime_call_identity(args, kwargs):
     return (len(args), *map(id, args), *map(id, kwargs.values()))
+
+
+def _structural_tensor_key(value):
+    shape = getattr(value, "shape", None)
+
+    if (
+        shape is None
+        or not hasattr(value, "stride")
+        or not hasattr(value, "dtype")
+        or not hasattr(value, "device")
+    ):
+        return None
+
+    shape = tuple(shape)
+
+    # Scalar tensors may carry runtime scalar values; keep the strict
+    # identity-checked path for them.
+    if not shape:
+        return None
+
+    try:
+        stride = tuple(value.stride())
+        storage_offset = (
+            value.storage_offset()
+            if hasattr(value, "storage_offset")
+            else None
+        )
+    except (AttributeError, RuntimeError, TypeError):
+        return None
+
+    return (
+        "tensor",
+        type(value),
+        shape,
+        stride,
+        value.dtype,
+        value.device,
+        storage_offset,
+    )
+
+
+def _structural_value_key(value):
+    if (
+        hasattr(value, "shape")
+        and hasattr(value, "dtype")
+        and hasattr(value, "device")
+    ):
+        return _structural_tensor_key(value)
+
+    if _is_cacheable_runtime_literal(value):
+        return ("literal", type(value), _runtime_literal_key(value))
+
+    return None
+
+
+def _structural_call_identity(args, kwargs):
+    positional = tuple(_structural_value_key(value) for value in args)
+    keywords = tuple(
+        (name, _structural_value_key(value)) for name, value in kwargs.items()
+    )
+
+    if any(value is None for value in positional) or any(
+        value is None for _name, value in keywords
+    ):
+        return None
+
+    return (len(args), positional, keywords)
+
+
+def _structural_alias_key(args, kwargs):
+    storages = []
+    labels = []
+
+    for value in (*args, *kwargs.values()):
+        if (
+            hasattr(value, "shape")
+            and hasattr(value, "dtype")
+            and hasattr(value, "device")
+        ):
+            try:
+                storage = (
+                    value.untyped_storage()
+                    if hasattr(value, "untyped_storage")
+                    else None
+                )
+                pointer = (
+                    storage.data_ptr()
+                    if storage is not None
+                    else value.data_ptr()
+                )
+            except (AttributeError, RuntimeError, TypeError):
+                return None
+
+            for index, previous in enumerate(storages):
+                if previous == pointer:
+                    labels.append(index)
+                    break
+            else:
+                storages.append(pointer)
+                labels.append(len(storages) - 1)
+        else:
+            labels.append(None)
+
+    return tuple(labels)
 
 
 def _two_tensor_call_identity(call_key):
@@ -973,10 +1078,15 @@ def _arm_prepared_runtime_launch(prepared, callback, token):
     )
 
 
+_STRUCTURAL_CACHE_SIZE = 32
+
+
 def _verified_runtime_launch(launch):
     active_identity = None
     active = None
     prepared_calls = {}
+    active_layout = None
+    layout_calls = {}
 
     def evict(identity, token):
         nonlocal active, active_identity
@@ -1008,7 +1118,41 @@ def _verified_runtime_launch(launch):
 
         return prepared
 
+    def remember_layout(layout_key, prepared):
+        nonlocal active_layout
+        layout_calls.pop(layout_key, None)
+
+        if len(layout_calls) >= _STRUCTURAL_CACHE_SIZE:
+            layout_calls.pop(next(iter(layout_calls)))
+
+        layout_calls[layout_key] = prepared
+        active_layout = (layout_key, prepared)
+
     def verified(*args, **kwargs):
+        nonlocal active_layout
+        layout_key = _structural_call_identity(args, kwargs)
+
+        if layout_key is not None:
+            layout_snapshot = active_layout
+
+            if (
+                layout_snapshot is not None
+                and layout_snapshot[0] == layout_key
+            ):
+                prepared = layout_snapshot[1]
+                return prepared.invoker(prepared, args, kwargs)
+
+            layout_cached = layout_calls.pop(layout_key, None)
+
+            if layout_cached is not None:
+                layout_calls[layout_key] = layout_cached
+                active_layout = (layout_key, layout_cached)
+                return layout_cached.invoker(
+                    layout_cached,
+                    args,
+                    kwargs,
+                )
+
         active_snapshot = active
         active_identity_snapshot = active_identity
         call_key = (
@@ -1053,6 +1197,13 @@ def _verified_runtime_launch(launch):
             return cached.invoker(cached, args, kwargs)
 
         prepared = launch._ninetoothed_prepare(args, kwargs)
+
+        if (
+            layout_key is not None
+            and getattr(prepared, "structural_reusable", False)
+        ):
+            remember_layout(layout_key, prepared)
+
         cached_prepared = remember(
             _two_tensor_call_identity(prepared.guard.two_tensor_state)
             if prepared.guard.two_tensor_state is not None
@@ -1181,6 +1332,15 @@ def _runtime_wrapper(
         )
         owner_refs = _runtime_owner_refs(args, kwargs, binding_plan)
 
+        structural_reusable = (
+            invocation_plan is not None
+            and not getattr(invocation_plan, "requires_values", True)
+            and getattr(invocation_plan, "fresh_arguments", False)
+            and binding_plan is not None
+            and not binding_plan.jagged_owners
+            and all(value.binding is None for value in binding_plan.values)
+        )
+
         return _PreparedRuntimeLaunch(
             guard=_VerifiedRuntimeCall.from_call(abi, args, kwargs),
             binding_plan=binding_plan,
@@ -1188,6 +1348,7 @@ def _runtime_wrapper(
             empty=False,
             invocation_plan=invocation_plan,
             invoker=invoke,
+            structural_reusable=structural_reusable,
         )
 
     def invoke(prepared, args, kwargs):

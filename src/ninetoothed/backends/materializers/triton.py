@@ -301,6 +301,7 @@ def _triton_prepare_invocation(function, kernel):
     class InvocationPlan:
         call: object
         requires_values: bool
+        fresh_arguments: bool = False
 
         def __call__(self, values, args, kwargs):
             if self.requires_values:
@@ -417,7 +418,7 @@ def _triton_prepare_invocation(function, kernel):
             planned_call.kwargs,
         )
 
-        return InvocationPlan(direct_call, False)
+        return InvocationPlan(direct_call, False, True)
 
     return prepare
 
@@ -504,11 +505,15 @@ def _tuned_runtime_launch(
         _public_values,
         _remember_verified_runtime_call,
         _runtime_call_identity,
+        _structural_alias_key,
+        _structural_call_identity,
     )
 
     active_identity = None
     active = None
     prepared_calls = {}
+    active_layout = None
+    layout_calls = {}
 
     def evict(identity, token):
         nonlocal active, active_identity
@@ -553,7 +558,51 @@ def _tuned_runtime_launch(
         except TypeError:
             return None
 
+    def remember_layout(layout_key, selected, prepared):
+        nonlocal active_layout
+        layout_calls.pop(layout_key, None)
+
+        if len(layout_calls) >= 32:
+            layout_calls.pop(next(iter(layout_calls)))
+
+        entry = (selected, prepared)
+        layout_calls[layout_key] = entry
+        active_layout = (layout_key, entry)
+
     def launch(*args, **kwargs):
+        nonlocal active_layout
+        layout_key = _structural_call_identity(args, kwargs)
+
+        if layout_key is not None:
+            alias_key = _structural_alias_key(args, kwargs)
+            layout_key = (
+                (layout_key, alias_key) if alias_key is not None else None
+            )
+
+        if layout_key is not None:
+            layout_snapshot = active_layout
+
+            if (
+                layout_snapshot is not None
+                and layout_snapshot[0] == layout_key
+            ):
+                selected, prepared = layout_snapshot[1]
+                record(selected)
+                return selected._ninetoothed_invoke_prepared(
+                    prepared, args, kwargs
+                )
+
+            layout_cached = layout_calls.pop(layout_key, None)
+
+            if layout_cached is not None:
+                layout_calls[layout_key] = layout_cached
+                active_layout = (layout_key, layout_cached)
+                selected, prepared = layout_cached
+                record(selected)
+                return selected._ninetoothed_invoke_prepared(
+                    prepared, args, kwargs
+                )
+
         active_snapshot = active
         active_identity_snapshot = active_identity
         identity = _runtime_call_identity(args, kwargs)
@@ -617,6 +666,8 @@ def _tuned_runtime_launch(
         if selected is None and alias_signature:
             selected = tuner._funcs[0]
 
+            prepared = None
+
             try:
                 prepared = selected._ninetoothed_prepare(
                     args,
@@ -637,6 +688,10 @@ def _tuned_runtime_launch(
                     selected,
                     prepared,
                 )
+                if layout_key is not None and getattr(
+                    prepared, "structural_reusable", False
+                ):
+                    remember_layout(layout_key, selected, prepared)
 
             record(selected)
 
@@ -652,6 +707,11 @@ def _tuned_runtime_launch(
             except Exception:  # noqa: BLE001
                 return result
 
+            if layout_key is not None and getattr(
+                prepared, "structural_reusable", False
+            ):
+                remember_layout(layout_key, selected, prepared)
+
             remember_best_effort(identity, selection_key, selected, prepared)
 
             return result
@@ -663,6 +723,11 @@ def _tuned_runtime_launch(
             record(selected)
 
             return result
+
+        if layout_key is not None and getattr(
+            prepared, "structural_reusable", False
+        ):
+            remember_layout(layout_key, selected, prepared)
 
         result = selected._ninetoothed_invoke_prepared(
             prepared,
@@ -764,6 +829,10 @@ def _runtime_vector_validator(compilation):
         )
         for actual, expected in reduction.get("program_constraints", ())
     )
+    shape_equal_constraints = tuple(
+        (sympy.sympify(str(left)), sympy.sympify(str(right)))
+        for left, right in reduction.get("shape_equal_constraints", ())
+    )
     expressions = (
         extent_expression,
         *(
@@ -771,6 +840,11 @@ def _runtime_vector_validator(compilation):
             for constraint in program_constraints
             for shape in constraint
             for expression in shape
+        ),
+        *(
+            expression
+            for constraint in shape_equal_constraints
+            for expression in constraint
         ),
     )
     bindings = {binding.name: binding for binding in compilation.launch_abi.kernel_args}
@@ -812,6 +886,13 @@ def _runtime_vector_validator(compilation):
             return int(resolved)
 
         extent = resolve(extent_expression)
+
+        for left, right in shape_equal_constraints:
+            if resolve(left) != resolve(right):
+                raise ValueError(
+                    "Row-vector reduction store extent does not match the "
+                    "reduction domain extent."
+                )
 
         if limit is not None and extent > limit:
             block = 1 << (extent - 1).bit_length()
