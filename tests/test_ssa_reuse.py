@@ -112,47 +112,33 @@ def test_cse_preserves_types_effects_and_signed_zero():
     ]
     assert any(str(x) == "-0.0" for x in values)
 
-    for backend in ("bangc", "ascendc"):
-        compilation = DEFAULT_COMPILER.compile(
-            CompileRequest(
-                arrangement=_row_arrangement,
-                application=_repeated_reduction,
-                tensors=(
-                    nt.Tensor(shape=(32, 129), dtype=nt.float32),
-                    nt.Tensor(shape=(32,), dtype=nt.float32),
-                ),
-                backend=backend,
-                max_num_configs=1,
-            )
-        )
-        assert "nt_tile_buffer_" in compilation.artifact.primary_source
 
-        if backend == "ascendc":
-            bf16 = DEFAULT_COMPILER.compile(
+def test_reduction_tile_selection():
+    for backend in ("bangc", "ascendc"):
+        for app, layout, dtype, expected in (
+            (_repeated_reduction, _row_arrangement, nt.float32, True),
+            (_normalize_row, _broadcast_row_arrangement, nt.float32, True),
+            (_normalize_row, _broadcast_row_arrangement, nt.bfloat16, False),
+        ):
+            if dtype == nt.bfloat16 and backend != "ascendc":
+                continue
+
+            shape = (7, 129)
+            out = shape[:1] if layout is _row_arrangement else shape
+            compilation = DEFAULT_COMPILER.compile(
                 CompileRequest(
-                    arrangement=_broadcast_row_arrangement,
-                    application=_normalize_row,
-                    tensors=tuple(
-                        nt.Tensor(shape=(7, 129), dtype=nt.bfloat16) for _ in range(2)
-                    ),
+                    arrangement=layout,
+                    application=app,
                     backend=backend,
+                    tensors=tuple(
+                        nt.Tensor(shape=s, dtype=dtype) for s in (shape, out)
+                    ),
                     max_num_configs=1,
                 )
             )
-            assert "nt_tile_buffer_" not in bf16.artifact.primary_source
-
-        compilation = DEFAULT_COMPILER.compile(
-            replace(
-                compilation.request,
-                frontend=None,
-                arrangement=_broadcast_row_arrangement,
-                application=_normalize_row,
-                tensors=tuple(
-                    nt.Tensor(shape=(64, 513), dtype=nt.float32) for _ in range(2)
-                ),
-            )
-        )
-        assert "nt_tile_buffer_" in compilation.artifact.primary_source
+            assert (
+                f"{backend}_scalar_tile_storage" in compilation.artifact.metadata
+            ) == expected
 
 
 def test_static_unroll_preserves_order_and_bounds():
@@ -262,7 +248,9 @@ def test_materialization_snapshots_stage_abi_and_aot_contract():
         retain_bound_plan(zero)
 
     compilation = _compilation()
-    assert not _compilation(size=32).artifact.execution_plans.get("materialization")
+    assert not _compilation(
+        size=32, pass_options={"*": {"threads": 128}}
+    ).artifact.execution_plans.get("materialization")
 
     def padded(*tensors):
         return tuple(t.pad(((64, 0), (0, 0))).tile((64, 64)) for t in tensors)
@@ -408,8 +396,8 @@ def test_cuda_reuse_pipeline_numerics_stream_and_aot(tmp_path):
     if not torch.cuda.is_available():
         pytest.skip("CUDA device required")
 
-    def symmetric(a, b, out):
-        out = (a @ b) + (a @ b).T  # noqa: F841
+    def skew(a, b, out):
+        out = (a @ b) - (a @ b).T  # noqa: F841
 
     for dtype in (torch.float16, torch.bfloat16):
         if dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
@@ -417,12 +405,16 @@ def test_cuda_reuse_pipeline_numerics_stream_and_aot(tmp_path):
 
         x = torch.eye(32, dtype=dtype)
         y = torch.zeros_like(x)
-        y[1, 17] = 65536 if dtype == torch.bfloat16 else 1
+        y[3, 17] = 65536 if dtype == torch.bfloat16 else 1
+        # Only the diagonal changes. Different accumulation orders must
+        # still cancel there when the same product is read twice.
+        x[0, 1:3] = torch.tensor([4096, -4096])
+        y[0, 0], y[1:3, 0] = 1, 4096
         out = torch.empty_like(x, device="cuda")
         matrix = nt.Tensor(shape=x.shape, dtype=str(dtype))
-        kernel = nt.make(_arrangement, symmetric, (matrix,) * 3, backend="cuda")
+        kernel = nt.make(_arrangement, skew, (matrix,) * 3, backend="cuda")
         kernel(x.cuda(), y.cuda(), out)
-        torch.testing.assert_close(out.cpu(), y + y.T, atol=0, rtol=0)
+        torch.testing.assert_close(out.cpu(), y - y.T, atol=0, rtol=0)
 
     for dtype in (torch.float32, torch.float16):
         if dtype == torch.float16:
@@ -464,16 +456,6 @@ def test_cuda_reuse_pipeline_numerics_stream_and_aot(tmp_path):
             == 1
         )
 
-        with torch.cuda.stream(torch.cuda.Stream()):
-            handle(*arguments, output)
-
-        torch.cuda.synchronize()
-        torch.testing.assert_close(
-            output.cpu(),
-            expected,
-            rtol=2e-3 if dtype == torch.float16 else 2e-5,
-            atol=2e-5 if dtype == torch.float16 else 2e-7,
-        )
         disabled = DEFAULT_COMPILER.compile(
             replace(
                 compilation.request,
@@ -484,25 +466,27 @@ def test_cuda_reuse_pipeline_numerics_stream_and_aot(tmp_path):
                 },
             )
         )
-        baseline = DEFAULT_COMPILER.materialize(disabled)
-        baseline(*arguments, output)
-        torch.cuda.synchronize()
-        torch.testing.assert_close(
-            output.cpu(),
-            expected,
-            rtol=2e-3 if dtype == torch.float16 else 2e-5,
-            atol=2e-5 if dtype == torch.float16 else 2e-7,
-        )
         built = DEFAULT_COMPILER.materialize(
             compilation, mode="aot", output_dir=tmp_path / str(dtype)
         )
         from ninetoothed.compiler import load_built_artifact
 
-        load_built_artifact(built._built_artifact)(*arguments, output)
-        torch.cuda.synchronize()
-        torch.testing.assert_close(
-            output.cpu(),
-            expected,
-            rtol=2e-3 if dtype == torch.float16 else 2e-5,
-            atol=2e-5 if dtype == torch.float16 else 2e-7,
-        )
+        for executable in (
+            handle,
+            DEFAULT_COMPILER.materialize(disabled),
+            load_built_artifact(built._built_artifact),
+        ):
+            output.fill_(float("nan"))
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+
+            with torch.cuda.stream(stream):
+                executable(*arguments, output)
+
+            stream.synchronize()
+            torch.testing.assert_close(
+                output.cpu(),
+                expected,
+                rtol=2e-3 if dtype == torch.float16 else 2e-5,
+                atol=2e-5 if dtype == torch.float16 else 2e-7,
+            )

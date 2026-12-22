@@ -397,15 +397,8 @@ class PlanMaterialization(Pass):
     supported_backends = (Target.CUDA,)
 
     def run(self, program: ssa.Program, context: Context) -> ssa.Program:
-        options = _pass_options(context, self.name)
+        options = _reuse_options(context, self.name)
         default = context.backend == Target.CUDA
-
-        if set(options) - {"enabled"} or not isinstance(
-            options.get("enabled", default), bool
-        ):
-            raise ValueError(
-                f"SSA pass `{self.name}` only accepts a boolean `enabled` option."
-            )
 
         enabled = options.get("enabled", default)
 
@@ -435,12 +428,19 @@ class PlanMaterialization(Pass):
         )
 
 
-def _reuse_pass_enabled(context, name):
-    options = _pass_options(context, name)
+def _reuse_options(context, name):
+    # Only inherit applicable defaults. Explicit pass options remain strict.
+    defaults = context.pass_options.get("*", {})
+    options = {"enabled": defaults["enabled"]} if "enabled" in defaults else {}
+    options.update(context.pass_options.get(name, {}))
 
     if set(options) - {"enabled"} or not isinstance(options.get("enabled", True), bool):
         raise ValueError(f"SSA pass `{name}` only accepts a boolean `enabled` option.")
-    return options.get("enabled", True)
+    return options
+
+
+def _reuse_pass_enabled(context, name):
+    return _reuse_options(context, name).get("enabled", True)
 
 
 def program_facts(program, name):
@@ -667,7 +667,7 @@ class DecomposeLinalg(Pass):
         # Accumulator precision is part of dot semantics, independent of tensorization.
         dot_dtypes = _linalg_input_dtypes(program)
 
-        if any(dtype in {"float16", "bfloat16"} for dtype in dot_dtypes):
+        if dot_dtypes and all(dtype in {"float16", "bfloat16"} for dtype in dot_dtypes):
             optimization["preserve_linalg"] = True
             program = _with_metadata(program, optimization=optimization)
 
@@ -1566,19 +1566,18 @@ def _decompose_linalg_block(
         value.name for operation in block.operations for value in operation.results
     } | {arg.name for arg in block.args}
     temp_index = _next_temp_index(existing_names)
-    # Folding into a store removes the producer, so it must be the only use.
-    stored = {
-        op.operands[0]
-        for op in block.operations
-        if op.opcode == "mem.store" and uses[op.operands[0]] == 1
-    }
+    # Each store can be decomposed independently if this accounts for every
+    # use. Sharing a producer must not change its lowering or dot precision.
+    stores = Counter(
+        op.operands[0] for op in block.operations if op.opcode == "mem.store"
+    )
     producers = {
         op.results[0].name: op
         for op in block.operations
         if op.opcode in {"linalg.transpose", "linalg.matmul", "linalg.dot"}
         and len(op.results) == 1
         and not op.regions
-        and op.results[0].name in stored
+        and stores[op.results[0].name] == uses[op.results[0].name] > 0
     }
     operations: list[ssa.Operation] = []
 
@@ -1696,12 +1695,41 @@ def _decompose_matmul_store(
     acc_init, temp_index = _fresh_value(existing_names, temp_index, scalar_type)
     kk = ssa.Value(name="%kk", type=ssa.Type(kind="index"))
     acc_iter = ssa.Value(name="%acc_iter", type=scalar_type)
-    lhs_value, temp_index = _fresh_value(
-        existing_names, temp_index, _scalar_type(value_types.get(lhs, output_type))
-    )
-    rhs_value, temp_index = _fresh_value(
-        existing_names, temp_index, _scalar_type(value_types.get(rhs, output_type))
-    )
+    loads = []
+    factors = []
+
+    for name, side, indices in (
+        (lhs, "lhs", (row.name, kk.name)),
+        (rhs, "rhs", (kk.name, col.name)),
+    ):
+        type_ = _scalar_type(value_types.get(name, output_type))
+        value, temp_index = _fresh_value(existing_names, temp_index, type_)
+        loads.append(
+            ssa.Operation(
+                opcode="tensor.extract",
+                operands=(name, *indices),
+                results=(value,),
+                attrs={"decomposition": "matmul", "operand": side},
+            )
+        )
+        # Scalar decomposition must multiply in the dot accumulator type.
+
+        if scalar_type.dtype and normalize_dtype(type_.dtype) != normalize_dtype(
+            scalar_type.dtype
+        ):
+            cast, temp_index = _fresh_value(existing_names, temp_index, scalar_type)
+            loads.append(
+                ssa.Operation(
+                    opcode="tensor.cast",
+                    operands=(value.name,),
+                    results=(cast,),
+                    attrs={"dtype": scalar_type.dtype},
+                )
+            )
+            value = cast
+
+        factors.append(value.name)
+
     product, temp_index = _fresh_value(existing_names, temp_index, scalar_type)
     acc_next, temp_index = _fresh_value(existing_names, temp_index, scalar_type)
     acc_result, temp_index = _fresh_value(existing_names, temp_index, scalar_type)
@@ -1744,21 +1772,10 @@ def _decompose_matmul_store(
                 name="matmul_k",
                 args=(kk, acc_iter),
                 operations=(
-                    ssa.Operation(
-                        opcode="tensor.extract",
-                        operands=(lhs, row.name, kk.name),
-                        results=(lhs_value,),
-                        attrs={"decomposition": "matmul", "operand": "lhs"},
-                    ),
-                    ssa.Operation(
-                        opcode="tensor.extract",
-                        operands=(rhs, kk.name, col.name),
-                        results=(rhs_value,),
-                        attrs={"decomposition": "matmul", "operand": "rhs"},
-                    ),
+                    *loads,
                     ssa.Operation(
                         opcode="arith.mul",
-                        operands=(lhs_value.name, rhs_value.name),
+                        operands=tuple(factors),
                         results=(product,),
                         attrs={"decomposition": "matmul"},
                     ),

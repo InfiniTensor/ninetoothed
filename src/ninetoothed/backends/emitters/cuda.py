@@ -6,11 +6,12 @@ from typing import Any
 
 from ninetoothed.backends.core import Target
 from ninetoothed.backends.emitters import ssa as common
-from ninetoothed.backends.emitters.analysis import walk_ops
+from ninetoothed.backends.emitters.analysis import dot_accumulation_plan, walk_ops
 from ninetoothed.backends.emitters.base import EmitterTarget, ModuleRenderContext
 from ninetoothed.backends.emitters.c_types import CComputedTypesMixin
 from ninetoothed.backends.emitters.context import EmitContext as _EmitContext
 from ninetoothed.backends.emitters.expressions import c_integer_expr
+from ninetoothed.compiler.effects import is_pointwise_expression
 from ninetoothed.ir import Kernel, ssa
 
 _access_axes = common.access_axes
@@ -37,6 +38,58 @@ _value_axes = common.value_axes
 _view_base_coords = common.view_base_coords
 
 
+def _uniform_dot_domain(program):
+    """Each lane must reach the collective and consume its own result element."""
+    if len(program.blocks) != 1:
+        return False
+
+    root = program.blocks[0].operations
+    operations = tuple(walk_ops(root))
+    dots = [op for op in operations if op.opcode in {"linalg.dot", "linalg.matmul"}]
+
+    if len(dots) != 1:
+        return False
+
+    # The C++ emitter may promote arithmetic. Only loads, their views and
+    # explicit conversions guarantee the declared dot operand precision.
+    stored = {value.name for value in program.inputs}
+    uniform = set()
+    result = dots[0].results[0]
+    dependent = {result.name}
+
+    for op in operations:
+        if op.opcode.startswith("reduce."):
+            return False
+
+        if op.opcode in {"arith.constant", "shape.dim"}:
+            uniform.update(value.name for value in op.results)
+
+        if op.opcode == "tensor.cast" or (
+            op.opcode in {"tensor.view", "tensor.extract", "linalg.transpose"}
+            and op.operands[0] in stored
+        ):
+            stored.update(value.name for value in op.results)
+
+        if op is dots[0] and not stored.issuperset(op.operands):
+            return False
+
+        if dependent.isdisjoint(op.operands) or op.opcode in {"mem.store", "scf.yield"}:
+            continue
+
+        if not is_pointwise_expression(op) or any(
+            value.type.shape != result.type.shape for value in op.results
+        ):
+            return False
+
+        dependent.update(value.name for value in op.results)
+
+    if any(op.regions for op in root):
+        plan = dot_accumulation_plan(program)
+
+        return plan is not None and uniform.issuperset(plan.loop.operands[:3])
+    return True
+
+
 @dataclass(frozen=True, kw_only=True)
 class CudaTarget(CComputedTypesMixin, EmitterTarget):
     backend: Target = Target.CUDA
@@ -47,27 +100,17 @@ class CudaTarget(CComputedTypesMixin, EmitterTarget):
     native_block_matmul: bool = True
 
     def can_emit_native_matmul(self, kernel) -> bool:
-        operations = tuple(
-            operation
-            for block in kernel.ssa.blocks
-            for operation in walk_ops(block.operations)
-        )
+        rows, cols = self.native_matmul_tile_shape(kernel, ())
 
         return (
             self.native_block_matmul
+            and common.schedule_int(kernel, "threads", rows * cols) == rows * cols
             and kernel.ssa.metadata.get("schedule", {}).get("mma_shape")
-            == {"m": 16, "n": 16, "k": 16}
+            == {"m": rows, "n": cols, "k": 16}
             # Explicit schedules can bypass candidate selection.
             and common.program_facts(kernel.ssa, "analysis").get("dot_input_dtypes")
             == ("float16", "float16")
-            and sum(
-                operation.opcode in {"linalg.dot", "linalg.matmul"}
-                for operation in operations
-            )
-            == 1
-            and not any(
-                operation.opcode.startswith("reduce.") for operation in operations
-            )
+            and _uniform_dot_domain(kernel.ssa)
         )
 
     def native_matmul_tile_shape(self, kernel, axes):

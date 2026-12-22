@@ -125,10 +125,11 @@ def check_native_baseline(tmp_path, *, backend, device, extra_integer_pairs=()):
             torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
             assert storage[0].item() == storage[-1].item() == -123
 
-    values = torch.tensor([[2**55 + 1, 2**55 + 3], [-(2**55) - 3, -(2**55) - 1]])
-
-    for dtype in (torch.int64, torch.bfloat16):
-        host = values.to(dtype)
+    for dtype, low, high in (
+        (torch.int64, 2**55 + 1, 2**55 + 3),
+        (torch.bfloat16, 2**55, 2**56),
+    ):
+        host = torch.tensor([[low, high], [-high, -low]], dtype=dtype)
         x = host.to(device)
         out = torch.empty(2, dtype=dtype).to(device)
 

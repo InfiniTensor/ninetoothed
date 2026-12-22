@@ -372,10 +372,14 @@ def plan_scalar_tiles(context, target, *, storage, budget, inline_elementwise=Fa
             elif op.opcode == "mem.store":
                 value, destination = op.operands[:2]
 
-                if op.attrs.get("source") or op.attrs.get("indices"):
-                    axes = shape(value)
-                else:
-                    axes = shape(destination, op.attrs.get("target_shape"))
+                # A partial or source view may not have the tile's coordinate
+                # domain. Leave its broadcasts to the coordinate-aware path.
+                axes = shape(destination, op.attrs.get("target_shape"))
+
+                if (
+                    op.attrs.get("source") or op.attrs.get("indices")
+                ) and axes != shape(value):
+                    raise ValueError("Broadcast to a nonlocal store domain.")
 
                 index = common.fresh_temp(local, "nt_tile_store")
                 coordinates = common.coords_from_linear(index, axes, target)

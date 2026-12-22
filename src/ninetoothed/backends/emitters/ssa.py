@@ -1141,15 +1141,11 @@ def _emit_operation(op: ssa.Operation, ctx: _EmitContext) -> None:
         value_name = op.operands[0]
         value = _emit_value(value_name, ctx)
         tensor = op.operands[1]
-        view_index = _store_index(op, ctx)
         info = ctx.tensor_infos.get(tensor)
 
         if op.attrs.get("source"):
-            rendered = tuple(
-                _emit_index_value(str(index), ctx)
-                for index in op.attrs.get("indices", ())
-            )
             source_axes = _source_axes(info, fallback=())
+            rendered = _indexed_store_coords(op, source_axes, ctx)
             remaining = max(0, len(source_axes) - len(rendered))
 
             if remaining:
@@ -1167,6 +1163,7 @@ def _emit_operation(op: ssa.Operation, ctx: _EmitContext) -> None:
                 ctx.target, _source_linear_index(info, rendered)
             )
         else:
+            view_index = _store_index(op, ctx)
             target_level = int(
                 op.attrs.get("target_dtype_level", _dtype_level(tensor, ctx))
             )
@@ -3674,14 +3671,19 @@ def _emit_scf_if_results(op: ssa.Operation, ctx: _EmitContext) -> None:
 def _scf_if_expr(op: ssa.Operation, ctx: _EmitContext) -> str:
     condition = _emit_value(op.operands[0], ctx)
 
-    if len(op.regions) == 1:
-        then_value = _region_yield(op.regions[0], ctx)
+    then_value = _region_yield(op.regions[0], ctx)
+    else_value = (
+        _region_yield(op.regions[1], ctx)
+        if len(op.regions) > 1
+        else ctx.target.literal(0.0)
+    )
+    # C++ cannot choose between a promoted expression and a half load
+    # when both implicit conversions are available.
+    dtype = op.results[0].type.dtype
 
-        return ctx.target.where(condition, then_value, ctx.target.literal(0.0))
-
-    then_region, else_region = op.regions[:2]
-    then_value = _region_yield(then_region, ctx)
-    else_value = _region_yield(else_region, ctx)
+    if ctx.target.c_style_syntax and dtype:
+        then_value = ctx.target.cast(dtype, then_value)
+        else_value = ctx.target.cast(dtype, else_value)
 
     return ctx.target.where(condition, then_value, else_value)
 
@@ -3770,7 +3772,7 @@ def _region_yield(
     child = ctx.child(
         lines=lines,
         memo=dict(ctx.memo),
-        local_suffix=_nested_local_suffix(ctx, f"expr_{region.name}"),
+        local_suffix=_nested_local_suffix(ctx, _fresh_temp(ctx, f"expr_{region.name}")),
     )
     yielded = None
 
@@ -4468,16 +4470,37 @@ def _default_tensor_index(name: str, ctx: _EmitContext) -> str:
     return _linearized_index(coords, axes) if coords else ctx.index_expr
 
 
-def _store_index(op: ssa.Operation, ctx: _EmitContext) -> str:
+def _indexed_store_coords(op, axes, ctx):
+    """Place explicit indices on their original axes and advance full slices."""
     indices = op.attrs.get("indices", ())
 
     if isinstance(indices, str):
         indices = (indices,)
 
-    if indices:
-        rendered = tuple(_emit_index_value(str(index), ctx) for index in indices)
+    rendered = tuple(_emit_index_value(str(index), ctx) for index in indices)
+    shape = tuple(map(str, op.attrs.get("target_shape", ())))
 
-        return _linearized_index(rendered, _value_axes(op.operands[1], ctx))
+    if not rendered or not shape or len(rendered) + len(shape) != len(axes):
+        return rendered
+
+    positions = re.findall(r"_index_(\d+)", op.attrs.get("subscript", ""))
+
+    if len(positions) != len(rendered):
+        return rendered
+
+    coords = list(_current_coords(shape, ctx))
+
+    for position, value in zip(positions, rendered):
+        coords.insert(int(position), value)
+
+    return tuple(coords)
+
+
+def _store_index(op: ssa.Operation, ctx: _EmitContext) -> str:
+    if op.attrs.get("indices"):
+        axes = _value_axes(op.operands[1], ctx)
+
+        return _linearized_index(_indexed_store_coords(op, axes, ctx), axes)
 
     if ctx.vector_program:
         axes = _value_axes(op.operands[1], ctx)
