@@ -26,6 +26,19 @@ _POINTWISE_CALLS = frozenset(
 )
 
 
+def is_full_tile(type_):
+    """Whether tile coordinates identify the same elements as source coordinates."""
+    attrs = type_.attrs
+    return (
+        not attrs.get("custom_tiling")
+        and attrs.get("jagged_dim") is None
+        and set(attrs.get("layout_operations", ())) <= {"tile"}
+        and all(str(dim) == "1" for dim in attrs.get("view_shape", ()))
+        and tuple(map(str, attrs.get("source_shape", type_.shape)))
+        == tuple(map(str, type_.shape))
+    )
+
+
 def broadcast_view_parts(operation):
     """Recognize full slices and inserted singleton axes without reindexing."""
     if operation.opcode != "tensor.view":

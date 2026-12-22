@@ -394,6 +394,14 @@ def _render_source(
         (store for store in stores if store.operands[1] == output), None
     )
     store_value_axes = _store_value_axes(primary_store, value_types)
+
+    if primary_store is not None and primary_store.attrs.get("source"):
+        # A slice may cover only the trailing axes of a sibling store.
+        for store in stores:
+            axes = _store_value_axes(store, value_types)
+            if axes and _axes_compatible_suffix(store_value_axes or (), axes):
+                store_value_axes = axes
+
     primary_atomic = None
 
     if store_value_axes is None:
@@ -437,12 +445,26 @@ def _render_source(
         and output_attrs.get("dtype_shapes")
     )
 
-    has_dot = any(op.opcode in {"linalg.dot", "linalg.matmul"} for op in walked_ops)
+    dots = {
+        op.results[0].name
+        for op in walked_ops
+        if op.opcode in {"linalg.dot", "linalg.matmul"}
+    }
+    preserve = program.metadata.get("optimization", {}).get("preserve_linalg")
+    # A terminal dot can still use coordinate-wise evaluation when scalar
+    # extraction was unsafe. Intermediate products need block values.
+    block_dot = dots and (
+        preserve
+        or any(
+            op.opcode != "mem.store" and not dots.isdisjoint(op.operands)
+            for op in walked_ops
+        )
+    )
     vector_block_program = bool(
         target.vector_value_semantics
         and split_outer_inner
         and (
-            (len(value_axes) == 2 and has_dot)
+            (len(value_axes) == 2 and block_dot)
             or (
                 program.metadata.get("schedule", {})
                 .get("block_reductions", {})
@@ -472,8 +494,8 @@ def _render_source(
         target.can_emit_native_matmul(kernel)
         and split_outer_inner
         and len(value_axes) == 2
-        and has_dot
-        and program.metadata.get("optimization", {}).get("preserve_linalg")
+        and dots
+        and preserve
     )
 
     if vector_scalar_program:
@@ -483,6 +505,11 @@ def _render_source(
         outer_index_expr = target.program_id(0)
         inner_index_expr = target.program_id(0)
     elif vector_block_program:
+        # Preserve scalar multiplication precision when a direct dot store
+        # shares a block with intermediate products.
+        if not preserve and any(store.operands[0] in dots for store in stores):
+            target = replace(target, precise_dot=True)
+
         axes = value_axes
         total = _target_index_expr(target, _product(value_axes))
         grid_total = _target_index_expr(target, _product(outer_axes))
@@ -1198,10 +1225,23 @@ def _emit_operation(op: ssa.Operation, ctx: _EmitContext) -> None:
         indexed_store = bool(op.attrs.get("indices"))
 
         if op.attrs.get("source"):
+            base_mask = _mask_for_coords(rendered, ctx)
+            shape = _store_value_axes(op, ctx.value_types)
+            if (
+                shape is not None
+                and len(shape) < len(ctx.output_axes)
+                and ctx.reduction_schedule is None
+                and ctx.outer_index_expr != ctx.inner_index_expr
+                and _axes_compatible_suffix(shape, ctx.output_axes)
+            ):
+                # Only the first copy of a projected slice owns its writes.
+                first = f"({ctx.inner_index_expr}) < ({_product(shape)})"
+                base_mask = f"({base_mask}) & ({first})" if base_mask else first
+
             mask = _source_bounds_mask(
                 info,
                 rendered,
-                base_mask=_mask_for_coords(rendered, ctx),
+                base_mask=base_mask,
             )
         else:
             base_mask = (
@@ -1712,7 +1752,7 @@ def _emit_linalg_dot(
         acc_expr = local
 
     k_extent = lhs_axes[-1]
-    loop_var = f"{local}_k"
+    loop_var = _fresh_temp(ctx, f"{local}_k")
     ctx.lines.append(ctx.target.loop_header(loop_var, "0", k_extent, "1"))
     body_lines: list[str] = []
     body = ctx.child(
@@ -1921,6 +1961,8 @@ def _emit_element(name: str, coords: tuple[str, ...], ctx: _EmitContext) -> str:
         return _emit_element(op.operands[0], _view_base_coords(op, coords, ctx), ctx)
 
     if op.opcode == "linalg.transpose":
+        if ctx.block_program and len(coords) == 2:
+            return _emit_value(name, ctx)
         return _emit_element(op.operands[0], tuple(reversed(coords)), ctx)
 
     if op.opcode == "tensor.cast":
@@ -4446,10 +4488,11 @@ def _fresh_temp(ctx: _EmitContext, prefix: str) -> str:
     if ctx.temp_counter is None:
         ctx.temp_counter = [0]
 
-    value = ctx.temp_counter[0]
-    ctx.temp_counter[0] += 1
-
-    return f"{prefix}_{value}"
+    while True:
+        name = f"{prefix}_{ctx.temp_counter[0]}"
+        ctx.temp_counter[0] += 1
+        if name not in ctx.parameter_names:
+            return name
 
 
 def _default_tensor_index(name: str, ctx: _EmitContext) -> str:
@@ -4480,7 +4523,7 @@ def _indexed_store_coords(op, axes, ctx):
     rendered = tuple(_emit_index_value(str(index), ctx) for index in indices)
     shape = tuple(map(str, op.attrs.get("target_shape", ())))
 
-    if not rendered or not shape or len(rendered) + len(shape) != len(axes):
+    if not shape or len(rendered) + len(shape) != len(axes):
         return rendered
 
     positions = re.findall(r"_index_(\d+)", op.attrs.get("subscript", ""))
@@ -4835,7 +4878,9 @@ def _store_value_axes(
     if store is None:
         return None
 
-    if not store.attrs.get("source") and "target_shape" in store.attrs:
+    # The verified slice defines the iteration domain even for a broadcast
+    # through .source, whose axes can differ from the reduction input.
+    if "target_shape" in store.attrs:
         return tuple(str(dim) for dim in store.attrs.get("target_shape", ()))
 
     if store.operands:

@@ -24,7 +24,12 @@ from typing import Any, Mapping
 from ninetoothed.backends.core import Target, normalize_target
 from ninetoothed.compiler.canonicalize import canonicalize_dtype_expressions
 from ninetoothed.compiler.cse import eliminate_common_subexpressions
-from ninetoothed.compiler.effects import operation_value_references, walk_operations
+from ninetoothed.compiler.effects import (
+    is_full_tile,
+    is_pointwise_expression,
+    operation_value_references,
+    walk_operations,
+)
 from ninetoothed.compiler.layout import LayoutTransfer, analyze_layout_transfer
 from ninetoothed.compiler.reduction_geometry import prove_unit_parallel_reductions
 from ninetoothed.compiler.reductions import analyze_reductions
@@ -671,7 +676,11 @@ class DecomposeLinalg(Pass):
             optimization["preserve_linalg"] = True
             program = _with_metadata(program, optimization=optimization)
 
-        if optimization.get("preserve_linalg"):
+        producers = (
+            {} if optimization.get("preserve_linalg") else _decomposable_stores(program)
+        )
+
+        if not producers:
             return _with_metadata(
                 program,
                 linalg_decomposed=False,
@@ -680,15 +689,9 @@ class DecomposeLinalg(Pass):
             )
 
         value_types = _program_value_types(program)
-        uses = Counter(value.name for value in program.outputs)
-        uses.update(
-            name
-            for block in program.blocks
-            for op in walk_operations(block.operations)
-            for name in operation_value_references(op)
-        )
+        existing_names = set(value_types)
         blocks = tuple(
-            _decompose_linalg_block(block, value_types, uses)
+            _decompose_linalg_block(block, value_types, producers, existing_names)
             for block in program.blocks
         )
 
@@ -1551,34 +1554,66 @@ def _map_operation(operation: ssa.Operation, fn) -> ssa.Operation:
     return fn(operation)
 
 
+def _decomposable_stores(program: ssa.Program) -> dict[str, ssa.Operation]:
+    # Scalar extraction uses storage coordinates and the stored element type.
+    # Computed operands and indexed destinations need their own coordinate maps.
+    inputs = {value.name for value in program.inputs}
+    whole = {value.name for value in program.inputs if is_full_tile(value.type)}
+    pointwise = {}
+    uses = Counter(value.name for value in program.outputs)
+    dots = set()
+
+    for block in program.blocks:
+        for op in walk_operations(block.operations):
+            uses.update(operation_value_references(op))
+
+            if op.opcode in {"linalg.matmul", "linalg.dot"}:
+                dots.add(op.results[0].name)
+
+    producers = {}
+
+    for block in program.blocks:
+        stores = Counter(
+            op.operands[0]
+            for op in block.operations
+            if op.opcode == "mem.store"
+            and op.operands[1] in inputs
+            and not op.attrs.get("indices")
+            and (not op.attrs.get("source") or op.operands[1] in whole)
+        )
+
+        for op in block.operations:
+            if whole == inputs and is_pointwise_expression(op):
+                for value in op.results:
+                    pointwise[value.name] = normalize_dtype(value.type.dtype)
+
+            if (
+                op.opcode in {"linalg.transpose", "linalg.matmul", "linalg.dot"}
+                and len(op.results) == 1
+                and not op.regions
+                and stores[op.results[0].name] == uses[op.results[0].name] > 0
+            ):
+                result = op.results[0]
+                # An intermediate must not round to a narrower storage type.
+                dtype = normalize_dtype(result.type.dtype)
+                if all(
+                    name in inputs
+                    or (name in pointwise and dtype and pointwise[name] == dtype)
+                    for name in op.operands
+                ):
+                    producers[result.name] = op
+
+    # A surviving dot requires block coordinates throughout the kernel.
+    return producers if dots.issubset(producers) else {}
+
+
 def _decompose_linalg_block(
     block: ssa.Block,
-    parent_value_types: Mapping[str, ssa.Type],
-    uses: Counter,
+    value_types: Mapping[str, ssa.Type],
+    producers: Mapping[str, ssa.Operation],
+    existing_names: set[str],
 ) -> ssa.Block:
-    value_types = dict(parent_value_types)
-    value_types.update({arg.name: arg.type for arg in block.args})
-
-    for operation in block.operations:
-        value_types.update({result.name: result.type for result in operation.results})
-
-    existing_names = {
-        value.name for operation in block.operations for value in operation.results
-    } | {arg.name for arg in block.args}
     temp_index = _next_temp_index(existing_names)
-    # Each store can be decomposed independently if this accounts for every
-    # use. Sharing a producer must not change its lowering or dot precision.
-    stores = Counter(
-        op.operands[0] for op in block.operations if op.opcode == "mem.store"
-    )
-    producers = {
-        op.results[0].name: op
-        for op in block.operations
-        if op.opcode in {"linalg.transpose", "linalg.matmul", "linalg.dot"}
-        and len(op.results) == 1
-        and not op.regions
-        and stores[op.results[0].name] == uses[op.results[0].name] > 0
-    }
     operations: list[ssa.Operation] = []
 
     for operation in block.operations:
@@ -1655,19 +1690,7 @@ def _decompose_linalg_block(
             temp_index = _next_temp_index(existing_names)
             continue
 
-        regions = tuple(
-            _decompose_linalg_block(region, value_types, uses)
-            for region in operation.regions
-        )
-        operations.append(
-            ssa.Operation(
-                opcode=operation.opcode,
-                operands=operation.operands,
-                results=operation.results,
-                attrs=operation.attrs,
-                regions=regions,
-            )
-        )
+        operations.append(operation)
     return ssa.Block(name=block.name, args=block.args, operations=tuple(operations))
 
 
@@ -1693,8 +1716,8 @@ def _decompose_matmul_store(
         existing_names, temp_index, ssa.Type(kind="scalar", dtype="int64")
     )
     acc_init, temp_index = _fresh_value(existing_names, temp_index, scalar_type)
-    kk = ssa.Value(name="%kk", type=ssa.Type(kind="index"))
-    acc_iter = ssa.Value(name="%acc_iter", type=scalar_type)
+    kk, temp_index = _fresh_value(existing_names, temp_index, ssa.Type(kind="index"))
+    acc_iter, temp_index = _fresh_value(existing_names, temp_index, scalar_type)
     loads = []
     factors = []
 

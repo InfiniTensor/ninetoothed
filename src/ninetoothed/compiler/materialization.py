@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from functools import cache
 
 from ninetoothed.compiler.effects import (
+    is_full_tile,
     is_pointwise_expression,
     operation_value_references,
     pure_expression,
@@ -206,13 +207,8 @@ def plan_materialization(
     # Scratch storage represents a single full tile without layout transforms.
     if any(
         not _static_matrix(value.type)
-        or value.type.attrs.get("custom_tiling")
-        or set(value.type.attrs.get("layout_operations", ())) - {"tile"}
-        or any(str(dim) != "1" for dim in value.type.attrs.get("view_shape", ()))
-        or tuple(map(str, value.type.attrs.get("source_shape", value.type.shape)))
-        != tuple(map(str, value.type.shape))
+        or not is_full_tile(value.type)
         or normalize_dtype(value.type.dtype) not in {"float16", "float32"}
-        or value.type.attrs.get("jagged_dim") is not None
         for value in program.inputs
     ):
         return None

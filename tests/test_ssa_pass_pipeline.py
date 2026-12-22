@@ -127,6 +127,24 @@ class TestPipeline:
         assert "arith.mul" in opcodes
         assert "arith.add" in opcodes
 
+        # A block-valued intermediate also constrains independent stores.
+        chain = _program(
+            "def chain(a, b, out, other):\n"
+            "    p = a @ a\n    out = p @ p\n    other = b @ b\n",
+            tuple(
+                TensorSpec(
+                    name=name,
+                    ndim=2,
+                    shape=("n", "n"),
+                    dtype="float16" if name == "a" else "float32",
+                )
+                for name in ("a", "b", "out", "other")
+            ),
+            "chain",
+        )
+        lowered = lower_for_target(chain, backend=Target.TRITON)
+        assert tuple(_opcodes(lowered.blocks[0].operations)).count("linalg.matmul") == 3
+
         for extent in ("8", "0"):
             program = _program(
                 "\ndef matmul(a, b, out):\n    out = a @ b\n",
