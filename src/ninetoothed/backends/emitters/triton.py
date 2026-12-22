@@ -10,6 +10,7 @@ from ninetoothed.backends.core import Target
 from ninetoothed.backends.emitters import ssa as common
 from ninetoothed.backends.emitters.base import EmitterTarget, ModuleRenderContext
 from ninetoothed.backends.emitters.expressions import replace_symbols
+from ninetoothed.compiler.effects import is_pointwise_expression, pure_expression
 from ninetoothed.compiler.layout import LayoutTransfer, serialize_layout_transfer
 from ninetoothed.ir import Kernel, ssa
 from ninetoothed.naming import is_meta
@@ -52,9 +53,193 @@ def _target_metadata(kernel: Kernel) -> dict[str, Any]:
     return dict(profile.get("metadata", {}))
 
 
+def _is_mlu_vector_reduction(context, reduction, axis):
+    kernel = context.kernel
+
+    return (
+        kernel.compiler_options.get("target", {}).get("platform") == "cambricon-mlu590"
+        and context.vector_program
+        and reduction.get("mode") == "row-vector"
+        and reduction.get("axis") == axis
+        and len(kernel.ssa.blocks) == 1
+    )
+
+
+def _is_mlu_row_program(context, reduction):
+    if not _is_mlu_vector_reduction(context, reduction, 1) or len(context.outputs) != 1:
+        return False
+
+    operations = context.kernel.ssa.blocks[0].operations
+    output = context.outputs[0]
+
+    if reduction.get("parallel_shape") != ("1",):
+        reductions = [op for op in operations if op.opcode.startswith("reduce.")]
+
+        if not (
+            len(reduction.get("value_shape", ())) == 2
+            and reduction.get("result_shape") == reduction.get("parallel_shape")
+            and len(reductions) == 1
+            and (reductions[0].opcode == "reduce.sum" or _is_single_extremum(context))
+            and operations[-1].operands[:1] == (reductions[0].results[0].name,)
+        ):
+            return False
+
+    return (
+        bool(operations)
+        and operations[-1].opcode == "mem.store"
+        and set(operations[-1].attrs) == {"target"}
+        and operations[-1].operands[1] == output
+        and all(
+            not op.regions and op.opcode != "mem.store" and output not in op.operands
+            for op in operations[:-1]
+        )
+    )
+
+
+def _is_single_extremum(context):
+    operations = context.kernel.ssa.blocks[0].operations
+
+    if len(operations) != 2:
+        return False
+
+    extremum, store = operations
+
+    return (
+        extremum.opcode in {"reduce.max", "reduce.min"}
+        and len(extremum.results) == 1
+        and store.operands[0] == extremum.results[0].name
+    )
+
+
+def _is_mlu_column_reduction(context, reduction):
+    """Recognize an independent output per column of a two-dimensional tile."""
+    return (
+        _is_mlu_vector_reduction(context, reduction, 0)
+        and len(reduction.get("value_shape", ())) == 2
+        and reduction.get("result_shape") == reduction.get("parallel_shape")
+    )
+
+
+def _is_direct_mlu_column_reduction(context, reduction):
+    if not _is_mlu_column_reduction(context, reduction) or len(context.outputs) != 1:
+        return False
+
+    kernel = context.kernel
+    operations = kernel.ssa.blocks[0].operations
+
+    if not operations:
+        return False
+
+    *expressions, store = operations
+    output = context.outputs[0]
+
+    return (
+        store.opcode == "mem.store"
+        and store.attrs == {"target": output}
+        and len(store.operands) == 2
+        and store.operands[1] == output
+        and tuple(reduction.get("reductions", ())) == (store.operands[0],)
+        and all(
+            pure_expression(op)
+            and (
+                output not in op.operands
+                or op.opcode in {"index.offset", "shape.dim", "tensor.stride"}
+            )
+            for op in expressions
+        )
+    )
+
+
+def _can_split_mlu_column_reduction(context, reduction):
+    if not (
+        _is_mlu_column_reduction(context, reduction)
+        and reduction.get("requires_reduction_domain_mask")
+    ):
+        return False
+
+    return _independent_reduction_stores(context, reduction, {"tile", "squeeze"})
+
+
+def _can_split_mlu_row_sum(context, reduction):
+    """Cover row sums using output coordinates or a pointwise epilogue."""
+    if not (
+        _is_mlu_vector_reduction(context, reduction, 1)
+        and len(context.outputs) == 1
+        and len(reduction.get("value_shape", ())) == 2
+        and reduction.get("result_shape") == reduction.get("parallel_shape")
+        and len(reduction.get("reductions", ())) == 1
+        and context.operations[reduction["reductions"][0]].opcode == "reduce.sum"
+    ):
+        return False
+
+    # These output views preserve row ownership. In particular, offset
+    # queries use the logical program id and never read the output buffer.
+    return _independent_reduction_stores(
+        context, reduction, {"tile", "squeeze", "unsqueeze", "flatten"}
+    )
+
+
+def _independent_reduction_stores(context, reduction, allowed_layouts):
+    """Prove whole, independently written outputs in the scheduled domain."""
+    outputs = set(context.outputs)
+    operations = context.kernel.ssa.blocks[0].operations
+    stores = context.stores
+    result_shape = tuple(reduction["result_shape"])
+    program_shape = tuple(reduction["program_shape"])
+    # The common schedule supplies one program domain for the reductions.
+    # Every write must consume a scheduled reduction in that same domain.
+    reduced_values = set(reduction["reductions"])
+
+    for op in operations:
+        if (
+            is_pointwise_expression(op)
+            and reduced_values.intersection(op.operands)
+            and all(result.type.shape == result_shape for result in op.results)
+        ):
+            reduced_values.update(result.name for result in op.results)
+
+    if not (
+        stores
+        and len(stores) == len(outputs)
+        and {op.operands[1] for op in stores} == outputs
+        and all(
+            op.attrs == {"target": op.operands[1]}
+            and context.value_types[op.operands[0]].shape == result_shape
+            and op.operands[0] in reduced_values
+            for op in stores
+        )
+        and all(
+            (op.opcode == "mem.store" and not op.regions)
+            or (
+                pure_expression(op)
+                and (
+                    outputs.isdisjoint(op.operands)
+                    or op.opcode in {"index.offset", "shape.dim", "tensor.stride"}
+                )
+            )
+            for op in operations
+        )
+    ):
+        return False
+
+    return all(
+        tensor.layout is not None
+        and len(tensor.layout.levels) == len(tensor.layout.value_accesses) == 1
+        and tensor.jagged_dim is None
+        and not tensor.attrs.get("custom_tiling", True)
+        and set(tensor.attrs.get("layout_operations", ())) <= allowed_layouts
+        and tuple(dim.render() for dim in tensor.layout.application_shape)
+        == result_shape
+        and tuple(dim.render() for dim in tensor.layout.view_shape) == program_shape
+        for tensor in context.kernel.tensors
+        if tensor.name in outputs
+    )
+
+
 @dataclass(frozen=True, kw_only=True)
 class TritonTarget(EmitterTarget):
     backend: Target = Target.TRITON
+    tan_function: str = "tl.tan"
     language: str = "python/triton"
     suffix: str = "triton.py"
     source_route: str = "ssa-unified-triton-emitter"
@@ -280,7 +465,7 @@ class TritonTarget(EmitterTarget):
             "sin": "tl.sin",
             "sinh": "tl.sinh",
             "sqrt": "tl.sqrt",
-            "tan": "tl.tan",
+            "tan": self.tan_function,
             "tanh": "libdevice.tanh",
         }
 
@@ -629,8 +814,25 @@ class TritonTarget(EmitterTarget):
             not has_explicit_program_grid
             or schedule.get("granularity") == "layout-transfer"
         )
+        reduction = schedule.get("reduction", {})
+        mlu_row = grid_limit is not None and (
+            _is_mlu_row_program(context, reduction)
+            or _can_split_mlu_row_sum(context, reduction)
+        )
+        mlu_column_split = grid_limit is not None and _can_split_mlu_column_reduction(
+            context, reduction
+        )
+        stride_on_overflow = grid_limit is not None and (
+            mlu_row
+            and _is_single_extremum(context)
+            or not mlu_column_split
+            and _is_direct_mlu_column_reduction(context, reduction)
+        )
+        split_on_overflow = mlu_column_split or mlu_row and not stride_on_overflow
         program_id = (
-            "ninetoothed_program_id" if uses_grid_stride_loop else "tl.program_id(0)"
+            "ninetoothed_program_id"
+            if uses_grid_stride_loop or stride_on_overflow
+            else "tl.program_id(0)"
         )
 
         if context.block_program:
@@ -666,7 +868,7 @@ class TritonTarget(EmitterTarget):
             else f"offsets < ({context.total})"
         )
 
-        if uses_grid_stride_loop:
+        if uses_grid_stride_loop or stride_on_overflow:
             logical_total = (
                 context.grid_total
                 if has_explicit_program_grid
@@ -681,7 +883,7 @@ class TritonTarget(EmitterTarget):
                 if has_explicit_program_grid
                 else f"tl.cdiv({kernel_grid_total}, BLOCK)"
             )
-            body = body.replace("tl.program_id(0)", program_id)
+            stride_body = body.replace("tl.program_id(0)", program_id)
 
             kernel_body = (
                 f"for {program_id} in tl.range(tl.program_id(0), "
@@ -689,7 +891,7 @@ class TritonTarget(EmitterTarget):
                 f"    offsets = {offsets}\n"
                 f"    {self.index_name} = offsets\n"
                 f"    mask = {mask}\n"
-                f"{common.indent_block(body, '    ')}"
+                f"{common.indent_block(stride_body, '    ')}"
             )
             launch_guard = (
                 f"    if _ninetoothed_num_warps > {grid_limit}:\n"
@@ -699,6 +901,19 @@ class TritonTarget(EmitterTarget):
                 f"(min({logical_total}, max(1, {grid_limit} // "
                 "_ninetoothed_num_warps)),)"
             )
+
+            if stride_on_overflow:
+                params += ",\n    NINETOOTHED_GRID_STRIDE: tl.constexpr"
+                launch_guard += (
+                    f"    _ninetoothed_count = {logical_total}\n"
+                    f"    _ninetoothed_capacity = {grid_limit} // _ninetoothed_num_warps\n"
+                )
+                launch_grid = "(min(_ninetoothed_count, _ninetoothed_capacity),)"
+                private_kernel_args += (
+                    "\n        NINETOOTHED_GRID_STRIDE="
+                    "_ninetoothed_count > _ninetoothed_capacity,"
+                )
+                overflow_body = kernel_body
         elif not has_explicit_program_grid:
             program_count = f"triton.cdiv({context.grid_total}, block)"
             launch_grid = f"({program_count},)"
@@ -711,7 +926,67 @@ class TritonTarget(EmitterTarget):
                 f"{body}"
             )
 
+            if stride_on_overflow:
+                kernel_body = (
+                    "if NINETOOTHED_GRID_STRIDE:\n"
+                    f"{common.indent_block(overflow_body, '    ')}\n"
+                    "else:\n"
+                    f"{common.indent_block(kernel_body, '    ')}"
+                )
+            elif split_on_overflow:
+                params += (
+                    ",\n    NINETOOTHED_GRID_2D: tl.constexpr,"
+                    "\n    NINETOOTHED_ROW_BASE: tl.constexpr"
+                )
+                requires_aligned_warps = (
+                    "" if mlu_column_split else " and _ninetoothed_num_warps % 4 == 0"
+                )
+                launch_guard = (
+                    f"    _ninetoothed_count = {context.grid_total}\n"
+                    f"    _ninetoothed_capacity = {grid_limit} // _ninetoothed_num_warps\n"
+                    "    _ninetoothed_split = (0 < _ninetoothed_capacity < _ninetoothed_count"
+                    f" <= 2147483647{requires_aligned_warps})\n"
+                    "    if _ninetoothed_split:\n"
+                    "        _ninetoothed_x = 1 << (_ninetoothed_capacity.bit_length() - 1)\n"
+                    "        _ninetoothed_y, _ninetoothed_tail = divmod(_ninetoothed_count, _ninetoothed_x)\n"
+                    f"        _ninetoothed_split = _ninetoothed_y <= {grid_limit}\n"
+                )
+                launch_grid = (
+                    "(_ninetoothed_x, _ninetoothed_y) if _ninetoothed_split "
+                    "else (_ninetoothed_count,)"
+                )
+                private_kernel_args += (
+                    "\n        NINETOOTHED_GRID_2D=_ninetoothed_split,"
+                    "\n        NINETOOTHED_ROW_BASE=_ninetoothed_base,"
+                )
+                mapped_body = kernel_body.replace(
+                    "tl.program_id(0)", "_ninetoothed_row"
+                )
+                kernel_body = (
+                    "if NINETOOTHED_GRID_2D:\n"
+                    "    _ninetoothed_row = NINETOOTHED_ROW_BASE + tl.program_id(1) * tl.num_programs(0) + tl.program_id(0)\n"
+                    f"{common.indent_block(mapped_body, '    ')}\n"
+                    "else:\n"
+                    f"{common.indent_block(kernel_body, '    ')}"
+                )
+
         result = context.outputs[0] if context.outputs else "None"
+        invocation = (
+            f"{kernel.kernel_name}_kernel[grid](\n"
+            f"        {kernel_args},\n        {private_kernel_args}\n"
+            "        BLOCK=block,\n        num_warps=_ninetoothed_num_warps,\n"
+            "        num_stages=_ninetoothed_num_stages,\n    )"
+        )
+
+        if split_on_overflow:
+            invocation = (
+                "_ninetoothed_base = 0\n    "
+                + invocation
+                + "\n    if _ninetoothed_split and _ninetoothed_tail:\n"
+                "        _ninetoothed_base = _ninetoothed_x * _ninetoothed_y\n"
+                "        grid = (_ninetoothed_tail,)\n"
+                + common.indent_block(invocation, "        ")
+            )
 
         return f'''"""Triton lowering generated by NineToothed from ssa.Program.
 
@@ -737,13 +1012,7 @@ def {kernel.kernel_name}_kernel(
 def launch_{kernel.kernel_name}({launch_params}):
     block = {block}
 {launch_guard}    grid = {launch_grid}
-    {kernel.kernel_name}_kernel[grid](
-        {kernel_args},
-        {private_kernel_args}
-        BLOCK=block,
-        num_warps=_ninetoothed_num_warps,
-        num_stages=_ninetoothed_num_stages,
-    )
+    {invocation}
     return {result}
 '''
 
@@ -763,7 +1032,13 @@ TARGET = TritonTarget()
 
 
 def emit(kernel: Kernel):
-    return common.emit(kernel, TARGET)
+    target = TARGET
+
+    if kernel.compiler_options.get("target", {}).get("platform") == "cambricon-mlu590":
+        # The MLU Triton package exposes `tan` on `libdevice`, not `tl`.
+        target = replace(target, tan_function="libdevice.tan")
+
+    return common.emit(kernel, target)
 
 
 __all__ = ["TARGET", "TritonTarget", "emit"]
