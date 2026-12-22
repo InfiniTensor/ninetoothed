@@ -28,6 +28,7 @@ if TYPE_CHECKING:
 
 class TritonBackend(Backend):
     name = Target.TRITON
+    supported_options = frozenset({"experimental_mlu_full_rows"})
     capability = Capability(
         name=name,
         emits_source=True,
@@ -38,6 +39,15 @@ class TritonBackend(Backend):
             "No source passthrough or kernel-specialized fallback is used.",
         ),
     )
+
+    def normalize_options(self, options):
+        result = dict(super().normalize_options(options))
+
+        for name, value in result.items():
+            if type(value) is not bool:
+                raise ValueError(f"Option `{name}` must be a boolean.")
+
+        return result
 
     def emit(self, kernel: Kernel) -> Artifact:
         return emit(kernel)

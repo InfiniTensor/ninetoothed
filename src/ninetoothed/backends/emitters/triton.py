@@ -10,6 +10,10 @@ from ninetoothed.backends.core import Target
 from ninetoothed.backends.emitters import ssa as common
 from ninetoothed.backends.emitters.base import EmitterTarget, ModuleRenderContext
 from ninetoothed.backends.emitters.expressions import replace_symbols
+from ninetoothed.backends.emitters.triton_full_rows import (
+    render_full_rows,
+    schedule_full_rows,
+)
 from ninetoothed.compiler.layout import LayoutTransfer, serialize_layout_transfer
 from ninetoothed.ir import Kernel, ssa
 from ninetoothed.naming import is_meta
@@ -416,6 +420,9 @@ class TritonTarget(EmitterTarget):
         schedule = program.metadata.get("schedule", {}) if program is not None else {}
         transfer = schedule.get("layout_transfer")
 
+        if transfer is None:
+            return schedule_full_rows(context)
+
         if (
             schedule.get("granularity") != "layout-transfer"
             or not isinstance(transfer, LayoutTransfer)
@@ -710,6 +717,14 @@ class TritonTarget(EmitterTarget):
                 f"mask = {mask}\n"
                 f"{body}"
             )
+
+        if "guarded_full_rows" in context.scheduled_metadata:
+            extra, args, guard, launch_grid, kernel_body = render_full_rows(
+                self, context, grid_limit, kernel_body, launch_grid
+            )
+            params += extra
+            private_kernel_args += args
+            launch_guard += guard
 
         result = context.outputs[0] if context.outputs else "None"
 
