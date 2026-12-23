@@ -1,6 +1,8 @@
 """AscendC scalar lowering through the shared typed SSA emitter."""
 
+import ast
 import math
+import os
 import re
 from dataclasses import dataclass, replace
 from typing import Any
@@ -224,10 +226,20 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
                     "nonoverlap_guard": guard,
                 }
 
+        used_plan = context.lowering_plans.get("scalar_tiles")
+        block_dim, block_source = _ascendc_block_dim(
+            context, plan=used_plan[0] if used_plan else None
+        )
         context.scheduled_metadata["ascendc_execution"] = {
-            "physical_blocks": 1,
-            "scalar_executor": "block-zero/subblock-zero",
-            "parallel_scalar_stores": False,
+            "physical_blocks": block_dim,
+            "scalar_executor": (
+                "block-zero/subblock-zero"
+                if block_dim <= 1
+                else "block-strided/subblock-zero"
+            ),
+            "parallel_scalar_stores": block_dim > 1,
+            "block_dim": block_dim,
+            "block_dim_source": block_source,
         }
 
         return context
@@ -290,7 +302,26 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
             f"    __gm__ {self.type_name(context.tensors[name].dtype)}* {name} = (__gm__ {self.type_name(context.tensors[name].dtype)}*){pointer};"
             for name, pointer in gm.items()
         )
-        fallback = f"for (int64_t {self.index_name}=0; {self.index_name}<({total}); ++{self.index_name}) {{\n{common.indent_block(body, '    ')}\n}}"
+        block_dim = _ascendc_selected_block_dim(context)
+
+        if block_dim > 1:
+            block_id = allocate_private_symbol("nt_ascendc_block_id", body, *names)
+            block_num = allocate_private_symbol("nt_ascendc_block_num", body, *names)
+            lower = block_id
+            step = block_num
+            preamble = f"""    int64_t {block_id} = (int64_t)GetBlockIdx();
+    int64_t {block_num} = (int64_t)GetBlockNum();
+    if ({block_num} < 1) {{ {block_num} = 1; }}
+"""
+            # 不再对 subblock 早退：AIV 子块也参与，覆盖由 GetBlockIdx/GetBlockNum 自洽保证
+            block_guard = "// block-partitioned execution"
+        else:
+            lower = "0"
+            step = "1"
+            preamble = ""
+            block_guard = "if (GetBlockIdx()!=0 || GetSubBlockIdx()!=0) { return; }"
+
+        fallback = f"for (int64_t {self.index_name}={lower}; {self.index_name}<({total}); {self.index_name} += {step}) {{\n{common.indent_block(body, '    ')}\n}}"
         selected = context.lowering_plans.get("scalar_tiles")
         task_body = fallback
 
@@ -301,7 +332,7 @@ class AscendCTarget(CScalarArithmeticMixin, EmitterTarget):
             task_body = (
                 f"if ({guard}) {{\n"
                 + common.indent_block("\n".join(arena), "    ")
-                + f"\n    for (int64_t {logical}=0; {logical}<({plan.tasks}); ++{logical}) {{\n"
+                + f"\n    for (int64_t {logical}={lower}; {logical}<({plan.tasks}); {logical} += {step}) {{\n"
                 + common.indent_block(tiled, "        ")
                 + "\n    }\n} else {\n"
                 + common.indent_block(fallback, "    ")
@@ -339,15 +370,15 @@ extern "C" __global__ __aicore__ void {kernel_name}_kernel(
 #ifdef __DAV_C220_CUBE__
     return;
 #endif
-    if (GetBlockIdx()!=0 || GetSubBlockIdx()!=0) {{ return; }}
-{casts}
+    {block_guard}
+{preamble}{casts}
 {common.indent_block(task_body, "    ")}
 }}
 extern "C" int launch_{kernel_name}(
 {_render_signature_params(host_parameters)}
 ) {{
 {decode}
-    {kernel_name}_kernel<<<1, nullptr, {stream}>>>({", ".join(arguments)});
+    {kernel_name}_kernel<<<{block_dim}, nullptr, {stream}>>>({", ".join(arguments)});
     return 0;
 }}
 """
@@ -444,6 +475,152 @@ _ASCENDC_CALL_FUNCS = {
     "tan": "nt_tan",
     "tanh": "nt_tanh",
 }
+
+
+# ---------------------------------------------------------------------------
+# AscendC 块级并行（多核切分）
+#
+# 改前行为：launch 恒为 `<<<1, ...>>>`，kernel 内第一句是
+# `if (GetBlockIdx()!=0 || GetSubBlockIdx()!=0) { return; }`，
+# 于是整张张量只由 0 号 block 的 0 号 subblock 串行处理。
+# 这里在满足**静态白名单前置条件**时，把工作域按 block 步进切分
+# （第 k 块处理 id, id+n, id+2n, ...），其余情况逐字保持原发射（无损回退）。
+# ---------------------------------------------------------------------------
+
+DEFAULT_ASCENDC_BLOCK_DIM = 48
+# 910B2(dav-c220) 为 24 AIC / 48 AIV，AIV_ONLY kernel 在 AIV 上执行，
+# 故取物理 AIV 数作默认块数；多余块只会排队，且内核用 GetBlockNum() 自洽，
+# 不会出现"块数不符→漏算"。可用 NINETOOTHED_ASCENDC_BLOCK_DIM 覆盖。
+MIN_ELEMENT_UNITS_PER_ASCENDC_BLOCK = 4096
+MIN_TILE_UNITS_PER_ASCENDC_BLOCK = 8
+
+
+def _eval_integer_node(node) -> int | None:
+    if isinstance(node, ast.Constant):
+        return node.value if isinstance(node.value, int) and not isinstance(node.value, bool) else None
+
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        value = _eval_integer_node(node.operand)
+
+        return None if value is None else -value
+
+    if isinstance(node, ast.BinOp) and isinstance(
+        node.op, (ast.Add, ast.Sub, ast.Mult, ast.FloorDiv, ast.Div, ast.Mod)
+    ):
+        left = _eval_integer_node(node.left)
+        right = _eval_integer_node(node.right)
+
+        if left is None or right is None:
+            return None
+
+        if isinstance(node.op, ast.Add):
+            return left + right
+
+        if isinstance(node.op, ast.Sub):
+            return left - right
+
+        if isinstance(node.op, ast.Mult):
+            return left * right
+
+        if right == 0:
+            return None
+
+        if isinstance(node.op, ast.Mod):
+            return left % right
+
+        return left // right
+
+    return None
+
+
+def _integer_literal_value(expression) -> int | None:
+    """仅当表达式是纯整数算式时给出其值；含符号/变量则 None（→ 无损回退）。"""
+    try:
+        node = ast.parse(str(expression), mode="eval").body
+    except (SyntaxError, ValueError):
+        return None
+
+    return _eval_integer_node(node)
+
+
+def _ascendc_parallel_rejection_reason(
+    context, *, allow_reductions: bool = False
+) -> str | None:
+    """静态白名单：无原子、非协作归约才允许块级并行；归约仅在 task 内独立时放行。"""
+    program = getattr(context.kernel, "ssa", None)
+
+    if program is None:
+        return "missing-ssa"
+
+    opcodes = {
+        operation.opcode
+        for block in program.blocks
+        for operation in _walk_ops(block.operations)
+    }
+
+    if not allow_reductions and any(
+        opcode.startswith("reduce.") for opcode in opcodes
+    ):
+        return "reduction-ops"
+
+    if any(opcode.startswith("mem.atomic") for opcode in opcodes):
+        return "atomic-ops"
+
+    if getattr(context, "cooperative_reduction_program", False):
+        return "cooperative-reduction"
+
+    return None
+
+
+def _ascendc_block_dim_limit(context) -> tuple[int, str]:
+    override = os.environ.get("NINETOOTHED_ASCENDC_BLOCK_DIM")
+
+    if override:
+        try:
+            value = int(override)
+        except ValueError:
+            return DEFAULT_ASCENDC_BLOCK_DIM, "default"
+
+        if value >= 1:
+            return value, "env"
+
+    return DEFAULT_ASCENDC_BLOCK_DIM, "default"
+
+
+def _ascendc_block_dim(context, *, plan) -> tuple[int, str]:
+    # 有 scalar-tiles plan 时任务是按 outer axes 划分的（task 之间独立），
+    # 归约发生在 task 内部，故可放行 reduce.*；无 plan 的逐元素回路仍必须挡。
+    reason = _ascendc_parallel_rejection_reason(
+        context, allow_reductions=plan is not None
+    )
+
+    if reason is not None:
+        return 1, f"rejected:{reason}"
+
+    if plan is not None:
+        units = _integer_literal_value(plan.tasks)
+        minimum = MIN_TILE_UNITS_PER_ASCENDC_BLOCK
+    else:
+        units = _integer_literal_value(context.total)
+        minimum = MIN_ELEMENT_UNITS_PER_ASCENDC_BLOCK
+
+    if units is None or units <= 0:
+        return 1, "unknown-work"
+
+    cap, source = _ascendc_block_dim_limit(context)
+    blocks = min(cap, max(1, units // minimum))
+
+    if blocks <= 1:
+        return 1, "work-too-small"
+
+    return blocks, f"heuristic:{source}:units={units}:min={minimum}"
+
+
+def _ascendc_selected_block_dim(context) -> int:
+    metadata = context.scheduled_metadata.get("ascendc_execution") or {}
+    value = metadata.get("block_dim", 1)
+
+    return value if isinstance(value, int) and value >= 1 else 1
 
 
 def _ascendc_validate_atomics(kernel: Kernel) -> None:

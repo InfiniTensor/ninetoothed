@@ -774,15 +774,26 @@ def _nt_cast_like(value, reference):
 """
 
 
+# 说明（跨平台适配修复，不改变数值语义）：
+# 原实现写成 `if dtype == tl.float16 or dtype == tl.bfloat16:`。该函数体不是普通 Python，
+# 而是会被 Triton 的 AST 生成器解析并在设备端常量折叠：`==` 两侧的 dtype 比较会先折叠成
+# Python `bool`，再对 `bool` 求值 `or`（`logical_or`）时直接抛
+# `AttributeError("'bool' object has no attribute 'logical_or'")`，
+# 使**所有含 exp/exp2 的 kernel** 编译失败（天数智芯 Triton 上稳定复现，
+# 表现为 CompilationError 或下游的 "All auto-tuning candidates failed"）。
+# 拆成嵌套 if 后分支语义逐一等价，但不再触发该 codegen 缺陷，且无任何测点特定 Shape 假设。
 _EXP_INPUT = """
 
 @triton.jit
 def _nt_exp_input(value):
     tensor_value = _nt_cast_like(value, value)
-    if tensor_value.dtype == tl.float16 or tensor_value.dtype == tl.bfloat16:
+    if tensor_value.dtype == tl.float16:
         return tensor_value.to(tl.float32)
     else:
-        return tensor_value
+        if tensor_value.dtype == tl.bfloat16:
+            return tensor_value.to(tl.float32)
+        else:
+            return tensor_value
 """
 
 

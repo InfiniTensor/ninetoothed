@@ -229,6 +229,15 @@ def _architecture(compilation) -> Mapping[str, Any]:
         architecture["ascendc_target"] = resolve_ascendc_arch(
             backend_options.get("arch", "native")
         )
+        # 执行几何（块级并行度）会改变发射出的 .ascendc 源，必须进缓存键，
+        # 否则单块旧产物会被多块请求复用（正确性不受影响但计时/调优被污染）。
+        # 只在**确实偏离单块**时并入：block_dim == 1 时发射源与基线逐字相同，
+        # 再塞一份冗余几何信息只会把所有 kernel 的缓存键改掉，令基线已编译产物
+        # 无法复用（昇腾上表现为把整轮 opt 评测从「命中缓存」退化成「全量重编译」）。
+        execution = dict(compilation.artifact.metadata.get("ascendc_execution") or {})
+
+        if execution.get("block_dim", 1) > 1:
+            architecture["ascendc_execution"] = execution
 
         return architecture
 
