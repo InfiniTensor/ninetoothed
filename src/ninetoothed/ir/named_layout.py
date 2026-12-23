@@ -176,7 +176,7 @@ def verify_named_layout(module):
 
     from ninetoothed.ir.named_projection import verify_projection
 
-    verify_projection(module)
+    verify_projection(module, groups, output_axes)
 
 
 def _verify_program(program, contract, value_axes):

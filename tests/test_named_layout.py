@@ -231,8 +231,17 @@ def test_named_axes_conflicts_are_rejected_before_codegen():
         Compiler().compile(request(mismatch))
 
 
-@pytest.mark.parametrize("field", ("coordinates", "mask", "extent_component"))
-def test_named_projection_rejects_consistently_changed_physical_access(field):
+@pytest.mark.parametrize(
+    ("offset", "mask"),
+    (
+        ("1", None),
+        ("(value_0 & 1) - value_0", None),
+        ("value_0 % value_0", None),
+        (None, "True"),
+        (None, "({mask}) & (N > 0)"),
+    ),
+)
+def test_named_projection_rejects_consistently_changed_physical_access(offset, mask):
     from ninetoothed.ir import IndexExpr
 
     def layout(x, out):
@@ -241,40 +250,33 @@ def test_named_projection_rejects_consistently_changed_physical_access(field):
     def copy_tile(x, out):
         out = x  # noqa: F841
 
-    tensors = (nt.Tensor(1, dtype="float32"), nt.Tensor(1, dtype="float32"))
-
-    if field == "extent_component":
-        tensors = tuple(
-            nt.Tensor(shape=(nt.Symbol("N") + 1,), dtype="float32") for _ in range(2)
-        )
-
     module = Compiler().frontend(
         CompileRequest(
             arrangement=layout,
             application=copy_tile,
-            tensors=tensors,
+            tensors=tuple(
+                nt.Tensor(shape=(nt.Symbol("N") + 1,), dtype="float32")
+                for _ in range(2)
+            ),
         )
     )
     spec = module.tensors[0]
     access = spec.layout.value_accesses[0]
-    changed = replace(access, predicate=IndexExpr.parse(True))
 
-    if field == "extent_component":
+    if offset is not None:
+        (index,) = access.source_indices
+        (stride,) = spec.layout.source_strides
         changed = replace(
             access,
-            predicate=IndexExpr.parse(f"({access.predicate.render()}) & (N > 0)"),
-        )
-
-    if field == "coordinates":
-        changed = replace(
-            access,
-            source_indices=(
-                IndexExpr.parse(f"({access.source_indices[0].render()}) + 1"),
-                *access.source_indices[1:],
-            ),
+            source_indices=(IndexExpr.parse(f"{index.render()} + ({offset})"),),
             linear_index=IndexExpr.parse(
-                f"({access.linear_index.render()}) + ({spec.attrs['source_strides'][0]})"
+                f"{access.linear_index.render()} + ({offset}) * {stride.render()}"
             ),
+        )
+    else:
+        changed = replace(
+            access,
+            predicate=IndexExpr.parse(mask.format(mask=access.predicate.render())),
         )
 
     templates = tuple(
@@ -302,7 +304,7 @@ def test_named_projection_rejects_consistently_changed_physical_access(field):
     )
 
     with pytest.raises(
-        LoweringError, match="Named.*(source coordinates|validity mask)"
+        LoweringError, match="(?i)named.*(coordinate|validity mask|divisor)"
     ):
         verify_module(module)
 
@@ -313,15 +315,20 @@ def test_named_contract_survives_freeze_specialization_and_cache_identity():
 
     compiler = Compiler()
     block = nt.Symbol("BLOCK_M", meta=True, lower_bound=16, upper_bound=32)
+    block_k = 32
 
     def layout(a, b, out):
         return (
-            a.axes("m", "k").tile((block, 32)),
-            b.axes("k", "n").tile((32, 64)),
+            a.axes("m", "k").tile((block, block_k)),
+            b.axes("k", "n").tile((block_k, 64)),
             out.axes("m", "n").tile((block, 64)),
         )
 
-    module = compiler.frontend(request(layout))
+    # One axis length also occurs inside the other axis's tile-count formula.
+    k = nt.Symbol("K")
+    req = request(layout)
+    a = nt.Tensor(shape=(k - (block_k - 1), k), dtype="float32", name="a")
+    module = compiler.frontend(replace(req, tensors=(a, *req.tensors[1:])))
     restored = pickle.loads(pickle.dumps(module))
     first = compiler.compile(CompileRequest(frontend=module))
     second = compiler.compile(CompileRequest(frontend=restored))
