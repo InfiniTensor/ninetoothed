@@ -443,16 +443,38 @@ class _RuntimeValueContract:
         ):
             return False
 
+        # With a structural cache key the caller's tensor is a different object
+        # than the one this contract was built from, by design: ntops kernels
+        # allocate their output inside every call.  The key already proved the
+        # layout matches, so the pointer-identity check below must not reject it;
+        # the state comparison that follows still validates every layout field.
+        if type(value) is not self.value_type:
+            return False
+
+        # Compare layout only.  `data_ptr` deliberately does not take part: a
+        # caller that allocates a fresh output each call always has a different
+        # pointer, and the pointer is not an input to the launch contract (the
+        # Triton direct invocation reads the tensor object from `_args` at call
+        # time).  Storage offset still matters because it shifts the view.
         current_state = (
             getattr(value, "shape", None),
             value.stride() if self.stride_callable else None,
             getattr(value, "dtype", None),
             getattr(value, "device", None),
-            value.data_ptr() if self.data_ptr_callable else None,
+            None,
             value.storage_offset() if self.storage_offset_callable else None,
         )
 
-        if current_state != self.tensor_state:
+        expected_state = (
+            self.tensor_state[0],
+            self.tensor_state[1],
+            self.tensor_state[2],
+            self.tensor_state[3],
+            None,
+            self.tensor_state[5],
+        )
+
+        if current_state != expected_state:
             return False
 
         if self.scalar_value is None:
@@ -877,6 +899,26 @@ class _PreparedRuntimeLaunch:
     cache_token: object | None = None
 
     @property
+    def reusable_after_owner_death(self) -> bool:
+        """True when the prepared plan reads its arguments at call time.
+
+        Only the static direct-invocation form (``requires_values == False``) does
+        that: it calls the kernel through a generated wrapper that pulls tensors
+        out of the current call's ``_args``/``_kwargs``.  Anything else -- the
+        value-carrying path, the empty launch, or a plan with no invocation
+        strategy at all -- may still reference the owner, so it keeps the strict
+        owner-lifetime behaviour.
+        """
+        plan = self.invocation_plan
+
+        return (
+            plan is not None
+            and not getattr(plan, "requires_values", True)
+            and not self.empty
+            and self.binding_plan is not None
+        )
+
+    @property
     def cacheable(self) -> bool:
         return (
             self.guard.cacheable
@@ -903,8 +945,53 @@ class _PreparedRuntimeLaunch:
 _VERIFIED_RUNTIME_CALL_CACHE_SIZE = 8
 
 
+def _runtime_structural_value_key(value):
+    """Build a key that identifies a runtime argument by layout and value.
+
+    Callers such as the ntops kernels allocate their output tensor inside every
+    call, so an id()-based key can never hit: the plan is rebuilt (including an
+    exec/compile of the direct invocation) on every single call.  Keying on the
+    structural properties lets a prepared plan be reused across calls whose
+    tensors have the same shape/stride/dtype/device, which is the common case.
+
+    Return None when the value has no stable structural identity, in which case
+    the caller falls back to id().
+    """
+    shape = getattr(value, "shape", None)
+
+    if shape is not None and hasattr(value, "dtype") and hasattr(value, "stride"):
+        try:
+            return (
+                "t",
+                tuple(shape),
+                tuple(value.stride()),
+                str(value.dtype),
+                str(value.device),
+                value.storage_offset(),
+            )
+        except (RuntimeError, TypeError):
+            return None
+
+    if isinstance(value, (int, float, bool, str, bytes, type(None))):
+        return ("s", type(value).__name__, value)
+
+    return None
+
+
 def _runtime_call_identity(args, kwargs):
-    return (len(args), *map(id, args), *map(id, kwargs.values()))
+    parts = []
+
+    for value in (*args, *kwargs.values()):
+        key = _runtime_structural_value_key(value)
+
+        if key is None:
+            # Unknown/unhashable argument: fall back to identity for this call so
+            # we never reuse a plan built for a different value.
+            return (len(args), *map(id, args), *map(id, kwargs.values()))
+
+        parts.append(key)
+
+    return (len(args), *parts)
 
 
 def _two_tensor_call_identity(call_key):
@@ -965,6 +1052,18 @@ def _arm_prepared_runtime_launch(prepared, callback, token):
 
     if any(owner is None for owner in owners):
         return None
+
+    # The Triton direct-invocation path takes its tensor arguments from
+    # `_args`/`_kwargs` at call time (see `CallRef`), so the plan does not embed
+    # any of the owner's pointers.  Tying its lifetime to the owner therefore
+    # only means "throw the plan away as soon as the caller's output tensor dies",
+    # which is exactly what makes per-call allocation pathologically slow.
+    #
+    # Keep the plan alive and let the bounded LRU in
+    # `_remember_verified_runtime_call` decide when to drop it.  `matches()` still
+    # validates the concrete values on every call, so correctness is unaffected.
+    if getattr(prepared, "reusable_after_owner_death", False):
+        return replace(prepared, cache_token=token)
 
     return replace(
         prepared,
