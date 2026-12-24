@@ -1,0 +1,99 @@
+{
+ "tag": "fn",
+ "form": "fused_norm",
+ "switch": "ROWNORM_GENERIC",
+ "seed": "fused-gate-2026-12-20",
+ "eligible_ops": 31,
+ "groups": {
+  "add_layer_norm": 8,
+  "add_rms_norm": 6,
+  "fused_add_rms_norm": 1,
+  "layer_norm": 6,
+  "other": 1,
+  "rms_norm": 9
+ },
+ "quota": {
+  "add_layer_norm": 3,
+  "add_rms_norm": 2,
+  "fused_add_rms_norm": 1,
+  "layer_norm": 2,
+  "other": 1,
+  "rms_norm": 3
+ },
+ "ops": [
+  {
+   "op": "add_layer_norm_neg",
+   "family": "add_layer_norm"
+  },
+  {
+   "op": "add_layer_norm_relu6",
+   "family": "add_layer_norm"
+  },
+  {
+   "op": "add_layer_norm_softshrink",
+   "family": "add_layer_norm"
+  },
+  {
+   "op": "add_rms_norm",
+   "family": "other"
+  },
+  {
+   "op": "add_rms_norm_softsign",
+   "family": "add_rms_norm"
+  },
+  {
+   "op": "add_rms_norm_square",
+   "family": "add_rms_norm"
+  },
+  {
+   "op": "fused_add_rms_norm",
+   "family": "fused_add_rms_norm"
+  },
+  {
+   "op": "layer_norm_logsigmoid",
+   "family": "layer_norm"
+  },
+  {
+   "op": "layer_norm_softshrink",
+   "family": "layer_norm"
+  },
+  {
+   "op": "rms_norm_logsigmoid",
+   "family": "rms_norm"
+  },
+  {
+   "op": "rms_norm_relu6",
+   "family": "rms_norm"
+  },
+  {
+   "op": "rms_norm_silu",
+   "family": "rms_norm"
+  }
+ ],
+ "cells": [
+  "add_layer_norm_neg@S",
+  "add_layer_norm_neg@M",
+  "add_layer_norm_relu6@S",
+  "add_layer_norm_relu6@M",
+  "add_layer_norm_softshrink@S",
+  "add_layer_norm_softshrink@M",
+  "add_rms_norm@S",
+  "add_rms_norm@M",
+  "add_rms_norm_softsign@S",
+  "add_rms_norm_softsign@M",
+  "add_rms_norm_square@S",
+  "add_rms_norm_square@M",
+  "fused_add_rms_norm@S",
+  "fused_add_rms_norm@M",
+  "layer_norm_logsigmoid@S",
+  "layer_norm_logsigmoid@M",
+  "layer_norm_softshrink@S",
+  "layer_norm_softshrink@M",
+  "rms_norm_logsigmoid@S",
+  "rms_norm_logsigmoid@M",
+  "rms_norm_relu6@S",
+  "rms_norm_relu6@M",
+  "rms_norm_silu@S",
+  "rms_norm_silu@M"
+ ]
+}

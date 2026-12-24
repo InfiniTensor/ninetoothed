@@ -1,0 +1,128 @@
+{
+ "seed": "gate900-2026-12-20",
+ "total": 900,
+ "all_ops": 1124,
+ "prior_used_ops": 537,
+ "new_operators": 582,
+ "old_cells_retested": [
+  "cumsum@D"
+ ],
+ "form_quotas": {
+  "attention": 10,
+  "contraction": 16,
+  "creation": 8,
+  "data_movement": 43,
+  "elementwise": 369,
+  "fused_contraction": 98,
+  "fused_elementwise": 38,
+  "fused_norm": 73,
+  "gate": 55,
+  "gather": 1,
+  "glu": 4,
+  "loss": 16,
+  "normalization": 3,
+  "reduction": 137,
+  "scan": 1,
+  "stencil": 28
+ },
+ "form_all_ops": {
+  "attention": 13,
+  "contraction": 20,
+  "creation": 11,
+  "data_movement": 54,
+  "elementwise": 457,
+  "fused_contraction": 122,
+  "fused_elementwise": 47,
+  "fused_norm": 91,
+  "gate": 69,
+  "gather": 2,
+  "glu": 6,
+  "loss": 20,
+  "normalization": 6,
+  "reduction": 170,
+  "scan": 1,
+  "stencil": 35
+ },
+ "all": {
+  "n": 900,
+  "forms": {
+   "attention": 10,
+   "contraction": 16,
+   "creation": 8,
+   "data_movement": 43,
+   "elementwise": 369,
+   "fused_contraction": 98,
+   "fused_elementwise": 38,
+   "fused_norm": 73,
+   "gate": 55,
+   "gather": 1,
+   "glu": 4,
+   "loss": 16,
+   "normalization": 3,
+   "reduction": 137,
+   "scan": 1,
+   "stencil": 28
+  },
+  "buckets": {
+   "D": 154,
+   "L": 248,
+   "M": 249,
+   "S": 249
+  }
+ },
+ "shards": {
+  "4card": {
+   "n": 400,
+   "forms": {
+    "attention": 4,
+    "contraction": 9,
+    "creation": 3,
+    "data_movement": 15,
+    "elementwise": 156,
+    "fused_contraction": 44,
+    "fused_elementwise": 16,
+    "fused_norm": 37,
+    "gate": 23,
+    "gather": 1,
+    "glu": 2,
+    "loss": 7,
+    "normalization": 2,
+    "reduction": 67,
+    "scan": 1,
+    "stencil": 13
+   },
+   "buckets": {
+    "D": 58,
+    "L": 117,
+    "M": 114,
+    "S": 111
+   }
+  },
+  "5card": {
+   "n": 500,
+   "forms": {
+    "attention": 6,
+    "contraction": 7,
+    "creation": 5,
+    "data_movement": 28,
+    "elementwise": 213,
+    "fused_contraction": 54,
+    "fused_elementwise": 22,
+    "fused_norm": 36,
+    "gate": 32,
+    "glu": 2,
+    "loss": 9,
+    "normalization": 1,
+    "reduction": 70,
+    "stencil": 15
+   },
+   "buckets": {
+    "D": 96,
+    "L": 131,
+    "M": 135,
+    "S": 138
+   }
+  }
+ },
+ "shard_overlap": 0
+}

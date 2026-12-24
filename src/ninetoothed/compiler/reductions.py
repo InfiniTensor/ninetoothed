@@ -117,14 +117,15 @@ def analyze_reductions(program: ssa.Program, tensors=()) -> Mapping[str, Any]:
             definitions,
             forwarded_values,
             tensor_specs,
-            allow_single_row_broadcast=uniform_domain
-            and independent_stores
-            and operand_type is not None
-            and len(operand_type.shape) == 2
-            and (
-                operation.attrs.get("axis") in {-1, 1}
-                or operation.attrs.get("axis") is None
+            allow_single_row_broadcast=(
+                operand_type is not None
+                and len(operand_type.shape) == 2
                 and str(operand_type.shape[0]) == "1"
+                and (single_store or independent_stores)
+                and (
+                    operation.attrs.get("axis") in {-1, 1}
+                    or operation.attrs.get("axis") is None
+                )
             ),
         )
         domains.append(domain)
@@ -373,6 +374,9 @@ def _consumer_contract(
             consumer_broadcast_ready = broadcast_ready
 
             if operation.opcode == "mem.store":
+                if broadcast_ready and allow_single_row_broadcast:
+                    continue
+
                 stored_type = value_types.get(value)
                 target_type = value_types.get(operation.operands[1])
                 target_shape = (

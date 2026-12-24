@@ -28,6 +28,7 @@ if TYPE_CHECKING:
 
 class TritonBackend(Backend):
     name = Target.TRITON
+    supported_options = frozenset({"cse_hoist", "tail_peeling"})
     capability = Capability(
         name=name,
         emits_source=True,

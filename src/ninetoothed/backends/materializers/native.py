@@ -89,6 +89,115 @@ def materialize_native_library(
     )
 
 
+def materialize_native_module(
+    compilations,
+    *,
+    source_suffix,
+    compile_library,
+    wrapper,
+    output_dir=None,
+    module_name="ninetoothed_module",
+):
+    """把**多个算子**编译进同一个动态库，共享固定支架。
+
+    动机（实测）：同一后端的产物里过半是逐字节相同的运行时支架
+    （昇腾单份产物 6 099 B，其中支架 3 170 B）。逐算子编译等于把这段运行时
+    复制并编译 N 遍。把 N 个算子合成一个翻译单元后，8 个昇腾算子的实测产物
+    从 47 166 B 降到 24 678 B（**-47.7%**）。
+
+    每个算子自带 ``extern "C" launch_<name>`` 入口，所以一个 ``.so`` 里
+    就是 N 个可绑定的入口，**不需要额外派发表**。
+
+    返回 ``(handles, statistics)``：``handles`` 与输入顺序一一对应，
+    ``statistics`` 是打包统计（节省字节、比例、括号平衡、被跳过的条目）。
+    """
+    from ninetoothed.compiler.cache import (
+        artifact_directory,
+        cache_lock,
+        compilation_cache_key,
+        compilation_toolchain_identity,
+        write_manifest,
+        write_source,
+    )
+    from ninetoothed.compiler.module_bundle import bundle_sources
+    from ninetoothed.compiler.runtime import Handle, _built_manifest, _publish_library
+
+    compilations = tuple(compilations)
+
+    if not compilations:
+        raise ValueError("materialize_native_module 需要至少一个 compilation")
+
+    artifact = compilations[0].artifact
+    toolchain = compilation_toolchain_identity(compilations[0])
+    compiler = toolchain[artifact.backend.value]
+
+    if not compiler.get("available"):
+        raise RuntimeError(
+            f"The {artifact.backend.value} backend requires its local SDK compiler."
+        )
+
+    bundle, statistics = bundle_sources(
+        [compilation.artifact.primary_source for compilation in compilations]
+    )
+
+    member_keys = sorted(
+        compilation_cache_key(compilation, toolchain=compilation_toolchain_identity(compilation))
+        for compilation in compilations
+    )
+    cache_key = hashlib.sha256(
+        ("\n".join(member_keys) + source_suffix).encode("utf-8")
+    ).hexdigest()
+
+    source = write_source(module_name, bundle, source_suffix, cache_key=cache_key)
+    library_name = f"{module_name}.{artifact.backend.value}.so"
+    cache_library = artifact_directory(cache_key) / library_name
+
+    with cache_lock(cache_library):
+        if not cache_library.is_file():
+            compile_library(
+                source,
+                cache_library,
+                arch=compiler.get(
+                    "arch",
+                    dict(compilations[0].request.backend_options or {}).get(
+                        "arch", "native"
+                    ),
+                ),
+                compiler=compiler["path"],
+            )
+
+        write_manifest(
+            cache_library.with_suffix(".manifest.json"),
+            _built_manifest(
+                compilations[0], cache_key, source, cache_library, toolchain=toolchain
+            ),
+        )
+
+    library_path = _publish_library(cache_library, output_dir, library_name)
+    handles = []
+
+    for compilation in compilations:
+        function = _bind_native_function(cache_library, compilation.artifact.entrypoint)
+        wrapped = wrapper(
+            function,
+            compilation.launch_abi,
+            compilation.kernel.tensors,
+        )
+        handles.append(
+            Handle(
+                compilation,
+                function,
+                wrapped,
+                compilation.artifact.primary_source,
+                library_path,
+                cache_key=cache_key,
+                toolchain=toolchain,
+            )
+        )
+
+    return tuple(handles), statistics
+
+
 def _bind_native_function(path, entrypoint, *, snapshot=False):
     if snapshot:
         from ninetoothed.compiler.cache import CACHE_DIR, atomic_write_bytes

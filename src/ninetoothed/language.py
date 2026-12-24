@@ -1,6 +1,14 @@
 import ast
 
-from triton.language.extra import libdevice
+try:
+    from triton.language.extra import libdevice
+except Exception:  # no triton (e.g. Ascend device)
+    class _LibDeviceStub:
+        def __getattr__(self, name):
+            def _missing(*args, **kwargs):
+                raise RuntimeError("libdevice.%s requires triton" % name)
+            return _missing
+    libdevice = _LibDeviceStub()
 
 from ninetoothed.symbol import Symbol
 

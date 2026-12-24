@@ -1,11 +1,17 @@
 from contextlib import contextmanager
 
-import triton
+try:
+    import triton
+except Exception:
+    triton = None
 
 
 @contextmanager
 def device_scope(device):
     """Select a device through the active Triton driver and restore it afterward."""
+    if triton is None:
+        yield
+        return
     driver = triton.runtime.driver.active
     previous = driver.get_current_device()
     index = device if isinstance(device, int) else getattr(device, "index", None)
@@ -23,6 +29,8 @@ def device_scope(device):
 
 def get_device_properties(device=None):
     """Normalize device limits through the active driver's runtime interface."""
+    if triton is None:
+        return {'backend': 'npu', 'arch': 'npu', 'warp_size': 1, 'max_shared_mem': 0}
     driver = triton.runtime.driver.active
 
     with device_scope(device):

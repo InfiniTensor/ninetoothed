@@ -24,6 +24,21 @@ class BangCMaterializer(Materializer):
     def aot_build(self, compilation, *, output_dir: str | Path):
         return _materialize(compilation, output_dir=output_dir)
 
+    def module_materialize(
+        self, compilations, *, output_dir=None, module_name="ninetoothed_module"
+    ):
+        """把多个算子编进同一个 `.so`（与 AscendC 同一机制）。"""
+        from ninetoothed.backends.materializers.native import materialize_native_module
+
+        return materialize_native_module(
+            compilations,
+            source_suffix="mlu",
+            compile_library=_compile_library,
+            wrapper=_bangc_wrapper,
+            output_dir=output_dir,
+            module_name=module_name,
+        )
+
     def load_built_artifact(self, built: BuiltArtifact):
         from ninetoothed.backends.materializers.native import load_native_artifact
 

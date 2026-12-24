@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Mapping
 
 from ninetoothed.backends.emitters.base import EmitterTarget
+from ninetoothed.backends.emitters.policies import CSEHoistPolicy, TailPeelingPolicy
 from ninetoothed.ir import Kernel, ssa
 
 if TYPE_CHECKING:
@@ -90,6 +91,11 @@ class EmitContext:
     tensor_buffers: Mapping[str, tuple[str, tuple[str, ...]]] = field(
         default_factory=dict
     )
+    total: str | None = None
+    linear_tile_end: str | None = None
+    linear_index_symbol: str | None = None
+    cse_hoist: CSEHoistPolicy = field(default_factory=CSEHoistPolicy)
+    tail_peeling: TailPeelingPolicy = field(default_factory=TailPeelingPolicy)
 
     def child(
         self,
@@ -147,6 +153,11 @@ class EmitContext:
             "scheduled_reductions": self.scheduled_reductions,
             "reduction_schedule": self.reduction_schedule,
             "tensor_buffers": self.tensor_buffers,
+            "total": self.total,
+            "linear_tile_end": self.linear_tile_end,
+            "linear_index_symbol": self.linear_index_symbol,
+            "cse_hoist": self.cse_hoist,
+            "tail_peeling": self.tail_peeling,
         }
         data.update(kwargs)
 

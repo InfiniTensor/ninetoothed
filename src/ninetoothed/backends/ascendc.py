@@ -33,6 +33,15 @@ class AscendCOptimizeSchedule(OptimizeSchedule):
     name = "ssa.ascendc.optimize_schedule"
     supported_backends = (Target.ASCENDC,)
 
+    def lower_row_group(self, program, schedule, context):
+        """Grouped rows lower to the shared SSA ``scalar-tile`` mapping.
+
+        Mirrors upstream #247: the common ``GroupReductionRows`` intent is
+        backend-neutral; AscendC's scalar emitter already understands
+        ``scalar-tile``.  The pass stays opt-in, so default codegen is unchanged.
+        """
+        return {"mapping": "scalar-tile"}
+
     def optimization_policy(self, backend, analysis, schedule):
         return {}
 

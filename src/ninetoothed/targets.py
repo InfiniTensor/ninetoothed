@@ -570,6 +570,27 @@ def create_default_platform_registry() -> PlatformRegistry:
             metadata={"triton_dot_operand_coercions": {"float32": "float16"}},
         ),
         PlatformProfile(
+            name="iluvatar-mr-v100",
+            accelerator_vendor="iluvatar",
+            accelerator_name="mr-v100",
+            compute_arch="ivcore20",
+            device_types=("cuda",),
+            backend_modes=_backend_modes((Target.TRITON,), modes=("jit",)),
+        ),
+        PlatformProfile(
+            name="enflame-suiyuan",
+            accelerator_vendor="enflame",
+            accelerator_name="suiyuan",
+            compute_arch="gcu",
+            device_types=("gcu",),
+            backend_modes={},
+            metadata={
+                "status": "unverified",
+                "toolchain": "TopsRider",
+                "note": "no NineTooThted backend verified; environment probe only",
+            },
+        ),
+        PlatformProfile(
             name="metax-c550",
             accelerator_vendor="metax",
             accelerator_name="c550",
@@ -610,6 +631,17 @@ def create_default_platform_registry() -> PlatformRegistry:
             accelerator_vendor="moore-threads",
             accelerator_name="mtt-s5000",
             compute_arch="musa-31",
+            device_types=("musa",),
+            backend_modes=_backend_modes((Target.TRITON,), modes=("jit",)),
+            backend_unsupported_capabilities={
+                Target.TRITON.value: frozenset({"reduction.min"})
+            },
+        ),
+        PlatformProfile(
+            name="moore-threads-mtt-s4000",
+            accelerator_vendor="moore-threads",
+            accelerator_name="mtt-s4000",
+            compute_arch="musa-22",
             device_types=("musa",),
             backend_modes=_backend_modes((Target.TRITON,), modes=("jit",)),
             backend_unsupported_capabilities={

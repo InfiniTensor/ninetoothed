@@ -72,6 +72,11 @@ class Handle:
         self._platform = compilation.target.platform.name
         self._kernel = kernel
         self._launch = launch
+        #: fastlaunch 的逐句柄调用缓存（``[launch, store, state, specs]``）。
+        #: 这里先占位，热路径就不用 ``getattr(self, "_nt_fast", None)``。
+        self._nt_fast = None
+        #: 由 ``_materialize_lazy`` 在选中特化后写入（见 ``update_handle``）。
+        self._nt_specialized = None
         self._source = str(source)
         self._library = None if library is None else str(library)
         self._ssa = compilation.kernel.ssa
@@ -104,6 +109,40 @@ class Handle:
 
     def __call__(self, *args, **kwargs):
         return self._launch(*args, **kwargs)
+
+
+def materialize_module(
+    compilations,
+    *,
+    output_dir: str | Path | None = None,
+    module_name: str = "ninetoothed_module",
+):
+    """把多个 compilation 编进**同一个库**，返回与输入顺序一致的 Handle 元组。
+
+    只有原生后端（AscendC / BangC）支持：Triton 走的是 JIT 源码缓存，
+    没有"一个 `.so` 多个入口"这一层，因此显式拒绝而不是静默退化。
+    """
+    compilations = tuple(compilations)
+
+    if not compilations:
+        raise ValueError("materialize_module 需要至少一个 compilation")
+
+    target = compilations[0].artifact.backend
+
+    if any(item.artifact.backend != target for item in compilations):
+        raise ValueError("同一模块内的算子必须使用同一个后端")
+
+    from ninetoothed.backends.materializers import materializer_for
+
+    materializer = materializer_for(target)
+    method = getattr(materializer, "module_materialize", None)
+
+    if method is None:
+        raise ValueError(
+            f"{target.value} 后端不支持模块化编译（只有原生后端有 `.so` 这一层）"
+        )
+
+    return method(compilations, output_dir=output_dir, module_name=module_name)
 
 
 def materialize(
@@ -211,6 +250,12 @@ def _requires_runtime_specialization(compilation) -> bool:
 
 
 def _materialize_lazy(compilation, *, output_dir=None, mode="jit") -> Handle:
+    # 逐次调用会重算参数绑定 / 契约校验 / 流查询；这些只依赖参数的"契约"，
+    # 不依赖内容，所以按契约记忆化（可用 NINETOOTHED_CACHE_LAUNCH=0 关闭）。
+    from ninetoothed.compiler import fastlaunch
+
+    fastlaunch.activate()
+
     artifact = compilation.artifact
     suffix = {
         Target.CUDA: "cu",
@@ -238,6 +283,9 @@ def _materialize_lazy(compilation, *, output_dir=None, mode="jit") -> Handle:
             handle._pass_trace = source_handle._pass_trace
             handle._launch_plan = source_handle._launch_plan
             handle._built_artifact = source_handle._built_artifact
+            #: 刚刚选中的那个特化句柄：fastlaunch 用它把“新参数契约”直接绑到
+            #: 正确的特化启动器，不必再猜 `specializations` 里到底是哪一个。
+            handle._nt_specialized = source_handle
 
     def launch(*args, **kwargs):
         nonlocal handle
@@ -444,10 +492,10 @@ class _RuntimeValueContract:
             return False
 
         current_state = (
-            getattr(value, "shape", None),
+            value.shape,
             value.stride() if self.stride_callable else None,
-            getattr(value, "dtype", None),
-            getattr(value, "device", None),
+            value.dtype,
+            value.device,
             value.data_ptr() if self.data_ptr_callable else None,
             value.storage_offset() if self.storage_offset_callable else None,
         )
@@ -1118,6 +1166,38 @@ def _runtime_wrapper(
 ):
     overrides = dict(binding_overrides or {})
 
+    # 输出位置在 prepare 时算一次：原实现每次调用都做 abi.public_args.index(...)。
+    if abi.outputs:
+        output_name = abi.outputs[0]
+        output_position = abi.public_args.index(output_name)
+
+        def output_of(args, kwargs):
+            return (
+                args[output_position]
+                if output_position < len(args)
+                else kwargs[output_name]
+            )
+
+        has_outputs = True
+    else:
+        output_name, output_position, has_outputs = None, -1, False
+
+        def output_of(args, kwargs):
+            return None
+
+    def invoke_static(prepared, args, kwargs):
+        """静态 invocation plan（FFI 实参已在 prepare 时绑定好）的窄路径。
+
+        跳过 ``empty`` / ``requires_values`` / ``resolve`` 三个分支和泛化的输出定位，
+        热路径只剩“读 plan → 调 plan → 取输出”。
+        """
+        result = prepared.invocation_plan((), args, kwargs)
+
+        if result is not None and not has_outputs:
+            return result
+
+        return output_of(args, kwargs)
+
     def prepare(args, kwargs, *, public=None):
         if public is None:
             public = _public_values(
@@ -1179,9 +1259,14 @@ def _runtime_wrapper(
             if prepare_invocation is not None and resolved is not None
             else None
         )
+        if invocation_plan is not None and has_outputs:
+            try:
+                invocation_plan._ninetoothed_output_position = output_position
+            except Exception:  # noqa: BLE001
+                pass
         owner_refs = _runtime_owner_refs(args, kwargs, binding_plan)
 
-        return _PreparedRuntimeLaunch(
+        prepared = _PreparedRuntimeLaunch(
             guard=_VerifiedRuntimeCall.from_call(abi, args, kwargs),
             binding_plan=binding_plan,
             owner_refs=owner_refs,
@@ -1190,9 +1275,19 @@ def _runtime_wrapper(
             invoker=invoke,
         )
 
+        if invocation_plan is not None and not getattr(
+            invocation_plan,
+            "requires_values",
+            True,
+        ):
+            # 实参已经绑死在这个 plan 里：预置窄 invoker，热路径不再走泛化分支。
+            prepared = replace(prepared, invoker=invoke_static)
+
+        return prepared
+
     def invoke(prepared, args, kwargs):
         if prepared.empty:
-            return _first_output_from_call(abi, args, kwargs)
+            return output_of(args, kwargs)
 
         invocation_plan = prepared.invocation_plan
         static_invocation = invocation_plan is not None and not getattr(
@@ -1222,9 +1317,9 @@ def _runtime_wrapper(
 
         del keepalive
 
-        if result is not None and not abi.outputs:
+        if result is not None and not has_outputs:
             return result
-        return _first_output_from_call(abi, args, kwargs)
+        return output_of(args, kwargs)
 
     def launch(*args, **kwargs):
         public = _public_values(
@@ -1256,7 +1351,7 @@ def _runtime_wrapper(
 
         del keepalive
 
-        if result is not None and not abi.outputs:
+        if result is not None and not has_outputs:
             return result
         return _first_output(abi, public)
 

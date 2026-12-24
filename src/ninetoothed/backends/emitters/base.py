@@ -51,6 +51,14 @@ class EmitterTarget(ABC):
     native_block_matmul: bool = False
     max_vector_numel: int | None = None
 
+    #: 该后端是否只生成"逐元素标量参考实现"（AscendC / BangC 目前是）。
+    #:
+    #: 这类后端把 kernel 体摊成 ``for (index...) { 单元素 DMA }``，
+    #: 因此 ``strides == 1`` 的"连续快路径"**换不来任何运行时收益**，
+    #: 只会把同一段函数体在产物里渲染两遍（AscendC 的 ``add`` 因此多出约 1.1 KB）。
+    #: 置 True 时，``_with_contiguous_1d_fast_path`` 直接返回通用体。
+    scalar_reference_codegen: bool = False
+
     def can_emit_native_matmul(self, kernel) -> bool:
         return self.native_block_matmul
 
@@ -166,6 +174,16 @@ class EmitterTarget(ABC):
             f"Emitter {type(self).__name__} has no program-id expression."
         )
 
+    def linear_tile_end(self) -> str | None:
+        """Exclusive upper bound of the current tile in linear-index space.
+
+        Returns e.g. ``program_id * BLOCK + BLOCK`` for a target whose tile
+        index is ``program_id * BLOCK + arange(0, BLOCK)``, and ``None`` when
+        the target has no such layout.  Tail peeling relies on this to know the
+        per-tile range ``index`` covers; ``None`` disables the transform.
+        """
+        return None
+
     def vector_reduce(self, operator: str, operand: str, axis: int) -> str:
         raise NotImplementedError(
             f"Emitter {type(self).__name__} has no vector reduction syntax."
@@ -255,6 +273,16 @@ class EmitterTarget(ABC):
 
     def vector_element(self, value: str, index: str) -> str:
         raise NotImplementedError("Vector element extraction is not supported.")
+
+    def dtype_expression(self, dtype: str) -> str:
+        """How this backend spells a *dtype constant* in emitted source.
+
+        Used to obtain a dtype without materialising a value of that dtype --
+        notably for reduction identities, where the previous spelling
+        `(operand).dtype` duplicated the whole load (and therefore a full
+        memory pass) just to read the element type.
+        """
+        return dtype
 
     def reduction_identity(self, dtype: str, operator: str, shape: str) -> str:
         raise NotImplementedError("Runtime reduction dtype is not supported.")

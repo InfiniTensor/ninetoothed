@@ -1,0 +1,638 @@
+{
+ "seed": "bulk-opt4-2026-12-20",
+ "method": "default coverage multicore_scalar op pool; exclude ids-200/400/mismatch50 ops; form-stratified D'Hondt min1; bucket largest remainder; distinct ops; sha1 stable",
+ "target": 60,
+ "pool_ops": 100,
+ "pool_cells": 256,
+ "pool_forms": {
+  "creation": 3,
+  "elementwise": 216,
+  "fused_elementwise": 6,
+  "gate": 15,
+  "loss": 15,
+  "normalization": 1
+ },
+ "selected": [
+  {
+   "id": "arctanh_@S",
+   "op": "arctanh_",
+   "form": "elementwise",
+   "bucket": "S",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 15
+  },
+  {
+   "id": "asinh_@M",
+   "op": "asinh_",
+   "form": "elementwise",
+   "bucket": "M",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 16
+  },
+  {
+   "id": "asinh_out@M",
+   "op": "asinh_out",
+   "form": "elementwise",
+   "bucket": "M",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 16
+  },
+  {
+   "id": "binary_cross_entropy@M",
+   "op": "binary_cross_entropy",
+   "form": "loss",
+   "bucket": "M",
+   "priority": "P1",
+   "category": "fused/general",
+   "stratum_population": 5,
+   "stratum_selected": 1
+  },
+  {
+   "id": "binary_cross_entropy_with_logits@L",
+   "op": "binary_cross_entropy_with_logits",
+   "form": "loss",
+   "bucket": "L",
+   "priority": "P1",
+   "category": "fused/general",
+   "stratum_population": 5,
+   "stratum_selected": 1
+  },
+  {
+   "id": "bitwise_and@L",
+   "op": "bitwise_and",
+   "form": "elementwise",
+   "bucket": "L",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 16
+  },
+  {
+   "id": "bitwise_and_scalar@L",
+   "op": "bitwise_and_scalar",
+   "form": "elementwise",
+   "bucket": "L",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 16
+  },
+  {
+   "id": "bitwise_and_scalar_out@L",
+   "op": "bitwise_and_scalar_out",
+   "form": "elementwise",
+   "bucket": "L",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 16
+  },
+  {
+   "id": "bitwise_left_shift@S",
+   "op": "bitwise_left_shift",
+   "form": "elementwise",
+   "bucket": "S",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 15
+  },
+  {
+   "id": "bitwise_left_shift_scalar_out@S",
+   "op": "bitwise_left_shift_scalar_out",
+   "form": "elementwise",
+   "bucket": "S",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 15
+  },
+  {
+   "id": "bitwise_not_@D",
+   "op": "bitwise_not_",
+   "form": "elementwise",
+   "bucket": "D",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 18,
+   "stratum_selected": 4
+  },
+  {
+   "id": "bitwise_not_out@M",
+   "op": "bitwise_not_out",
+   "form": "elementwise",
+   "bucket": "M",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 16
+  },
+  {
+   "id": "bitwise_or_scalar@L",
+   "op": "bitwise_or_scalar",
+   "form": "elementwise",
+   "bucket": "L",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 16
+  },
+  {
+   "id": "bitwise_or_tensor@D",
+   "op": "bitwise_or_tensor",
+   "form": "elementwise",
+   "bucket": "D",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 18,
+   "stratum_selected": 4
+  },
+  {
+   "id": "bitwise_right_shift@S",
+   "op": "bitwise_right_shift",
+   "form": "elementwise",
+   "bucket": "S",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 15
+  },
+  {
+   "id": "bitwise_right_shift_scalar@M",
+   "op": "bitwise_right_shift_scalar",
+   "form": "elementwise",
+   "bucket": "M",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 16
+  },
+  {
+   "id": "bitwise_xor@L",
+   "op": "bitwise_xor",
+   "form": "elementwise",
+   "bucket": "L",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 16
+  },
+  {
+   "id": "cos_out@L",
+   "op": "cos_out",
+   "form": "elementwise",
+   "bucket": "L",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 16
+  },
+  {
+   "id": "div_mode_@D",
+   "op": "div_mode_",
+   "form": "elementwise",
+   "bucket": "D",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 18,
+   "stratum_selected": 4
+  },
+  {
+   "id": "erf_out@S",
+   "op": "erf_out",
+   "form": "elementwise",
+   "bucket": "S",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 15
+  },
+  {
+   "id": "eye_m@D",
+   "op": "eye_m",
+   "form": "creation",
+   "bucket": "D",
+   "priority": "P2",
+   "category": "creation",
+   "stratum_population": 3,
+   "stratum_selected": 1
+  },
+  {
+   "id": "floor@S",
+   "op": "floor",
+   "form": "elementwise",
+   "bucket": "S",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 15
+  },
+  {
+   "id": "floor_divide_scalar@S",
+   "op": "floor_divide_scalar",
+   "form": "elementwise",
+   "bucket": "S",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 15
+  },
+  {
+   "id": "floor_out@D",
+   "op": "floor_out",
+   "form": "elementwise",
+   "bucket": "D",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 18,
+   "stratum_selected": 4
+  },
+  {
+   "id": "fmod_scalar@S",
+   "op": "fmod_scalar",
+   "form": "elementwise",
+   "bucket": "S",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 15
+  },
+  {
+   "id": "fmod_scalar_out@S",
+   "op": "fmod_scalar_out",
+   "form": "elementwise",
+   "bucket": "S",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 15
+  },
+  {
+   "id": "functional_gelu@L",
+   "op": "functional_gelu",
+   "form": "elementwise",
+   "bucket": "L",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 16
+  },
+  {
+   "id": "functional_logsigmoid@L",
+   "op": "functional_logsigmoid",
+   "form": "elementwise",
+   "bucket": "L",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 16
+  },
+  {
+   "id": "functional_logsigmoid_out@M",
+   "op": "functional_logsigmoid_out",
+   "form": "elementwise",
+   "bucket": "M",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 16
+  },
+  {
+   "id": "functional_mish@L",
+   "op": "functional_mish",
+   "form": "elementwise",
+   "bucket": "L",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 16
+  },
+  {
+   "id": "functional_mish_out@M",
+   "op": "functional_mish_out",
+   "form": "elementwise",
+   "bucket": "M",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 16
+  },
+  {
+   "id": "functional_softplus@L",
+   "op": "functional_softplus",
+   "form": "elementwise",
+   "bucket": "L",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 16
+  },
+  {
+   "id": "gate_mish_add_mul@M",
+   "op": "gate_mish_add_mul",
+   "form": "gate",
+   "bucket": "M",
+   "priority": "P1",
+   "category": "fused/general",
+   "stratum_population": 5,
+   "stratum_selected": 1
+  },
+  {
+   "id": "gate_mish_mul@L",
+   "op": "gate_mish_mul",
+   "form": "gate",
+   "bucket": "L",
+   "priority": "P1",
+   "category": "fused/general",
+   "stratum_population": 5,
+   "stratum_selected": 1
+  },
+  {
+   "id": "gate_mish_mul_add@S",
+   "op": "gate_mish_mul_add",
+   "form": "gate",
+   "bucket": "S",
+   "priority": "P1",
+   "category": "fused/general",
+   "stratum_population": 5,
+   "stratum_selected": 1
+  },
+  {
+   "id": "gelu_out@S",
+   "op": "gelu_out",
+   "form": "elementwise",
+   "bucket": "S",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 15
+  },
+  {
+   "id": "local_response_norm@D",
+   "op": "local_response_norm",
+   "form": "normalization",
+   "bucket": "D",
+   "priority": "P0",
+   "category": "normalization",
+   "stratum_population": 1,
+   "stratum_selected": 1
+  },
+  {
+   "id": "log10@L",
+   "op": "log10",
+   "form": "elementwise",
+   "bucket": "L",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 16
+  },
+  {
+   "id": "log_out@M",
+   "op": "log_out",
+   "form": "elementwise",
+   "bucket": "M",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 16
+  },
+  {
+   "id": "log_sigmoid_out@S",
+   "op": "log_sigmoid_out",
+   "form": "elementwise",
+   "bucket": "S",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 15
+  },
+  {
+   "id": "logaddexp@M",
+   "op": "logaddexp",
+   "form": "elementwise",
+   "bucket": "M",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 16
+  },
+  {
+   "id": "logaddexp_out@M",
+   "op": "logaddexp_out",
+   "form": "elementwise",
+   "bucket": "M",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 16
+  },
+  {
+   "id": "logit@L",
+   "op": "logit",
+   "form": "elementwise",
+   "bucket": "L",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 16
+  },
+  {
+   "id": "logsigmoid@S",
+   "op": "logsigmoid",
+   "form": "elementwise",
+   "bucket": "S",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 15
+  },
+  {
+   "id": "mish@L",
+   "op": "mish",
+   "form": "elementwise",
+   "bucket": "L",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 16
+  },
+  {
+   "id": "pow_scalar_out@S",
+   "op": "pow_scalar_out",
+   "form": "elementwise",
+   "bucket": "S",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 15
+  },
+  {
+   "id": "remainder@L",
+   "op": "remainder",
+   "form": "elementwise",
+   "bucket": "L",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 16
+  },
+  {
+   "id": "remainder_scalar@L",
+   "op": "remainder_scalar",
+   "form": "elementwise",
+   "bucket": "L",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 16
+  },
+  {
+   "id": "residual_softplus@L",
+   "op": "residual_softplus",
+   "form": "fused_elementwise",
+   "bucket": "L",
+   "priority": "P1",
+   "category": "fused/general",
+   "stratum_population": 2,
+   "stratum_selected": 1
+  },
+  {
+   "id": "round_out@S",
+   "op": "round_out",
+   "form": "elementwise",
+   "bucket": "S",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 15
+  },
+  {
+   "id": "sin_out@S",
+   "op": "sin_out",
+   "form": "elementwise",
+   "bucket": "S",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 15
+  },
+  {
+   "id": "soft_margin_loss@S",
+   "op": "soft_margin_loss",
+   "form": "loss",
+   "bucket": "S",
+   "priority": "P1",
+   "category": "fused/general",
+   "stratum_population": 5,
+   "stratum_selected": 1
+  },
+  {
+   "id": "softplus_out@M",
+   "op": "softplus_out",
+   "form": "elementwise",
+   "bucket": "M",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 16
+  },
+  {
+   "id": "special_logit@M",
+   "op": "special_logit",
+   "form": "elementwise",
+   "bucket": "M",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 16
+  },
+  {
+   "id": "special_ndtr_out@M",
+   "op": "special_ndtr_out",
+   "form": "elementwise",
+   "bucket": "M",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 16
+  },
+  {
+   "id": "special_sinc@M",
+   "op": "special_sinc",
+   "form": "elementwise",
+   "bucket": "M",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 16
+  },
+  {
+   "id": "special_xlog1py@M",
+   "op": "special_xlog1py",
+   "form": "elementwise",
+   "bucket": "M",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 16
+  },
+  {
+   "id": "special_xlogy@M",
+   "op": "special_xlogy",
+   "form": "elementwise",
+   "bucket": "M",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 16
+  },
+  {
+   "id": "tan@M",
+   "op": "tan",
+   "form": "elementwise",
+   "bucket": "M",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 16
+  },
+  {
+   "id": "trunc_divide_scalar@L",
+   "op": "trunc_divide_scalar",
+   "form": "elementwise",
+   "bucket": "L",
+   "priority": "P2",
+   "category": "pointwise",
+   "stratum_population": 66,
+   "stratum_selected": 16
+  }
+ ],
+ "counts": {
+  "form": {
+   "elementwise": 51,
+   "loss": 3,
+   "creation": 1,
+   "gate": 3,
+   "normalization": 1,
+   "fused_elementwise": 1
+  },
+  "bucket": {
+   "S": 17,
+   "M": 18,
+   "L": 19,
+   "D": 6
+  },
+  "priority": {
+   "P2": 52,
+   "P1": 7,
+   "P0": 1
+  }
+ }
+}

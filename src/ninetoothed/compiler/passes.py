@@ -774,10 +774,15 @@ class ValidateTargetCapabilities(Pass):
 
 
 def create_default_registry() -> Registry:
+    from ninetoothed.compiler.redundancy import EliminateRedundancy
     from ninetoothed.compiler.row_reductions import GroupReductionRows
 
     registry = Registry()
     registry.register(Canonicalize, tags=("generic", "required"))
+    registry.register(
+        EliminateRedundancy,
+        tags=("generic", "optimization", "redundancy", "required"),
+    )
     registry.register(AnalyzeEffects, tags=("generic", "analysis", "required"))
     registry.register(SelectSchedule, tags=("schedule",))
     registry.register(GroupReductionRows, tags=("schedule", "reduction"))

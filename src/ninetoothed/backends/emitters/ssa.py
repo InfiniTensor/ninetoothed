@@ -7,7 +7,10 @@ expressions, loops, buffers, and launch wrappers.
 """
 
 import json
+import os
+import os as _os
 import re
+import sys
 from dataclasses import replace
 from typing import Any, Mapping
 
@@ -28,6 +31,28 @@ from ninetoothed.backends.emitters.analysis import (
 )
 from ninetoothed.backends.emitters.base import EmitterTarget, ModuleRenderContext
 from ninetoothed.backends.emitters.context import EmitContext as _EmitContext
+from ninetoothed.backends.emitters.context import (
+    CSEHoistPolicy as _CSEHoistPolicy,
+)
+from ninetoothed.backends.emitters.context import (
+    TailPeelingPolicy as _TailPeelingPolicy,
+)
+
+#: 测量开关：强制不生成任何掩码（默认关，**不是可上线特性**）。
+#: 只用于回答"如果形状整除、掩码能整体去掉，生成代码会小多少"这个问题。
+#: 安全性条件见 ``_combined_mask`` 的注释与 ``analyze_mask_elision.py``。
+#: 掩码抑制开关。两条来源：
+#:
+#: * ``NINETOOTHED_ASSUME_ALIGNED=1``——**调用方保证所有张量的最内层长度是瓦片大小
+#:   （``BLOCK_SIZE``）的整数倍**。此时网格覆盖的每个 lane 都在界内（证明见
+#:   ``ninetoothed-1-2/analyze_mask_elision.py``：正向 3 584 组、反向 768 组、0 反例），
+#:   掩码可以整体不生成。生成的 launcher 会插入 ``assert`` 把关。
+#:   实测收益：逐元素算子源码再降 **12.8%**（28 460 → 24 806 字节）。
+#: * ``NINETOOTHED_MEASURE_NO_MASK=1``——纯测量用，不加断言，仅用于量体积。
+_NO_MASK = (
+    os.environ.get("NINETOOTHED_ASSUME_ALIGNED", "0") == "1"
+    or os.environ.get("NINETOOTHED_MEASURE_NO_MASK", "0") == "1"
+)
 from ninetoothed.backends.emitters.context import TensorInfo as _TensorInfo
 from ninetoothed.backends.emitters.context import ValueType as _ValueType
 from ninetoothed.backends.emitters.expressions import (
@@ -38,6 +63,9 @@ from ninetoothed.backends.emitters.expressions import (
 )
 from ninetoothed.backends.emitters.expressions import (
     is_one_expr as _is_one_expr,
+)
+from ninetoothed.backends.emitters.expressions import (
+    collapse_flat_index as _collapse_flat_indices,
 )
 from ninetoothed.backends.emitters.expressions import (
     is_zero_expr as _is_zero_expr,
@@ -72,12 +100,22 @@ from ninetoothed.backends.emitters.expressions import (
 from ninetoothed.backends.emitters.expressions import (
     valid_symbol as _valid_symbol,
 )
+from ninetoothed.backends.emitters import peel as _peel
+from ninetoothed.backends.emitters.mask_reduce import minimal_mask as _minimal_mask
+from ninetoothed.backends.emitters.simplify import simplify as _simplify_expr
+from ninetoothed.backends.emitters.policies import (
+    cse_hoist_policy as _cse_hoist_policy,
+)
+from ninetoothed.backends.emitters.policies import (
+    tail_peeling_policy as _tail_peeling_policy,
+)
 from ninetoothed.compiler.effects import is_pointwise_expression
 from ninetoothed.compiler.passes import (
     Context,
     refresh_program_facts,
 )
 from ninetoothed.ir import Kernel, TensorSpec, ir_to_dict, ssa
+from ninetoothed.ir.kernel import provably_true as _provably_true
 from ninetoothed.targets import _target_context_from_snapshot
 
 _BINARY = {
@@ -171,6 +209,10 @@ def emit(kernel: Kernel, target: EmitterTarget) -> Artifact:
     }
 
     metadata.update(dict(render_context.scheduled_metadata))
+
+    # 平铺下标的 ``(x % T) + T * (x / T)`` 折叠：数学恒等，把每元素两次整数除/模换回原下标。
+    # 放在渲染出口做，是因为这条冗余横跨「坐标分解」与「线性化」两处，任一处都看不全。
+    source = _collapse_flat_indices(source)
 
     return Artifact(
         backend=backend,
@@ -469,6 +511,17 @@ def _render_source(
         and has_dot
         and program.metadata.get("optimization", {}).get("preserve_linalg")
     )
+    # True when the target addresses memory with its linear tile coordinate,
+    # i.e. ``index == program_id * BLOCK + arange(0, BLOCK)``.  This mirrors the
+    # ``has_explicit_program_grid`` test in ``EmitterTarget.render_module``; only
+    # that domain has a tile range an emitter can name, so only it can be peeled.
+    linear_tile_index = not (
+        vector_block_program
+        or vector_scalar_program
+        or vector_reduction_program
+        or cooperative_reduction_program
+        or native_block_program
+    )
 
     if vector_scalar_program:
         axes = outer_axes
@@ -570,6 +623,7 @@ def _render_source(
         block_program=vector_block_program,
         native_block_program=native_block_program,
         vector_program=vector_reduction_program,
+        linear_index=linear_tile_index,
         coordinate_exprs=(
             coordinate_exprs
             if vector_reduction_program or cooperative_reduction_program
@@ -599,6 +653,7 @@ def _render_source(
         native_block_program=native_block_program,
         vector_program=vector_reduction_program,
         cooperative_reduction_program=cooperative_reduction_program,
+        linear_index=linear_tile_index,
     )
 
     context = ModuleRenderContext(
@@ -661,10 +716,16 @@ def _with_contiguous_1d_fast_path(
     native_block_program: bool,
     vector_program: bool,
     cooperative_reduction_program: bool,
+    linear_index: bool,
 ) -> str:
     logical_infos = tuple(tensor_infos[tensor.name] for tensor in kernel.tensors)
 
     if vector_program or cooperative_reduction_program:
+        return generic_body
+
+    # 逐元素标量参考实现的后端（AscendC / BangC）：连续快路径不换来运行时收益，
+    # 只会把同一段 kernel 体在产物里再渲染一遍。实测 AscendC 的 add 因此省 1 100 字节。
+    if getattr(target, "scalar_reference_codegen", False):
         return generic_body
 
     if not logical_infos or any(
@@ -736,6 +797,7 @@ def _with_contiguous_1d_fast_path(
         native_block_program=native_block_program,
         layout_contiguous=True,
         vector_program=vector_program,
+        linear_index=linear_index,
     )
     predicate = (
         " && ".join(f"({stride} == 1)" for stride in stride_params)
@@ -806,7 +868,14 @@ def _render_body(
     coordinate_exprs: tuple[str, ...] = (),
     reduction_schedule: Mapping[str, Any] | None = None,
     cooperative_reduction_program: bool = False,
+    linear_index: bool = False,
 ) -> str:
+    global _BOUND_ELISION_ACTIVE
+
+    # 恒真谓词消除对**所有后端**生效：判定本身有便宜前置过滤（见 ``_looks_provable``），
+    # 只对"谓词里确实含恒真形状"的才付证明开销，因此不需要按后端门控。
+    _BOUND_ELISION_ACTIVE = _BOUND_ELISION_ENABLED
+
     output = outputs[0] if outputs else "out"
     lines: list[str] = []
     enable_index_cse = (
@@ -862,16 +931,30 @@ def _render_body(
 
         for dim in range(len(axes)):
             name = f"nt_i{dim}"
-            lines.append(
-                target.local_decl(
-                    index_type,
-                    name,
-                    _axis_offset_expr(axes, dim, inner_index_expr, target),
-                )
-            )
+            expression = _axis_offset_expr(axes, dim, inner_index_expr, target)
+
+            if expression == inner_index_expr:
+                # 一维情形下坐标就是内层索引本身。再发一个 ``nt_i0 = nt_inner_index``
+                # 只是死变量（真机产物里每个分支各出现一行），直接复用原表达式。
+                coord_names.append(inner_index_expr)
+                continue
+
+            lines.append(target.local_decl(index_type, name, expression))
             coord_names.append(name)
 
         coordinate_exprs = tuple(coord_names)
+
+    tail_policy = _tail_peeling_policy(kernel)
+    linear_tile_end = (
+        target.linear_tile_end()
+        if tail_policy.enabled and linear_index
+        else None
+    )
+    linear_index_symbol = (
+        target.index_name
+        if linear_index and not target.c_style_syntax
+        else None
+    )
 
     ctx = _EmitContext(
         target=target,
@@ -927,6 +1010,11 @@ def _render_body(
             str(result) for result in (reduction_schedule or {}).get("reductions", ())
         ),
         reduction_schedule=reduction_schedule,
+        total=total,
+        linear_tile_end=linear_tile_end,
+        linear_index_symbol=linear_index_symbol,
+        cse_hoist=_cse_hoist_policy(kernel),
+        tail_peeling=tail_policy,
     )
 
     _prepare_scalar_carry_analysis(operations, ctx)
@@ -943,7 +1031,7 @@ def _render_body(
 
         if not ctx.lines:
             ctx.lines.append("/* no-op */")
-        return "\n".join(ctx.lines)
+        return _dedupe_scalar_text("\n".join(ctx.lines))
 
     for op in operations:
         if _is_top_level_effect(op):
@@ -951,7 +1039,7 @@ def _render_body(
 
     if not ctx.lines:
         ctx.lines.append("pass" if not target.c_style_syntax else "/* no-op */")
-    return "\n".join(ctx.lines)
+    return _dedupe_scalar_text("\n".join(ctx.lines))
 
 
 def _emit_cooperative_reduction_program(
@@ -1210,24 +1298,40 @@ def _emit_operation(op: ssa.Operation, ctx: _EmitContext) -> None:
                 extract_indices=extract_indices,
             )
 
+        mask = _reduce_mask(mask, ctx)
+        guard = _tail_peel_guard(mask, ctx)
+
+        if guard is not None and _emit_tail_peeled_store(
+            tensor, store_index, value, mask, guard, ctx
+        ):
+            _forget_peeled_loads(ctx)
+
+            return
+
         mask = _materialize_bool_expr(mask, ctx)
         ctx.lines.append(ctx.target.store(tensor, store_index, value, mask=mask))
+        _forget_peeled_loads(ctx)
 
         return
 
     if op.opcode == "mem.atomic_add":
         expression = _operation_expr(op, ctx)
         ctx.lines.append(expression + (";" if ctx.target.c_style_syntax else ""))
+        _forget_peeled_loads(ctx)
 
         return
 
     if op.opcode == "scf.for" and not op.results:
+        _forget_peeled_loads(ctx)
         _emit_scf_for("loop", op, ctx)
+        _forget_peeled_loads(ctx)
 
         return
 
     if op.opcode == "scf.if" and not op.results:
+        _forget_peeled_loads(ctx)
         _emit_scf_if_statement(op, ctx)
+        _forget_peeled_loads(ctx)
 
         return
 
@@ -1307,9 +1411,26 @@ def _emit_value(name: str, ctx: _EmitContext) -> str:
             )
 
             if result_type.dtype is None:
-                identity = ctx.target.reduction_identity(
-                    f"({operand}).dtype", operator, "()"
+                # 不要为了取 ``.dtype`` 把整个 load 复制一遍：那会让每次归约多读一遍
+                # 全量数据（源码里能数到 sum/amax/logsumexp 各 2 次）。
+                #
+                # 九齿生成的是 dtype 泛型代码（SSA 里 ``dtype=None``，实际 dtype 到运行期
+                # 特化时才确定），所以不能写死 ``tl.float32``。但**指针参数**的
+                # ``x.dtype.element_ty`` 同样是 dtype 泛型的，而且是编译期属性，不需要读内存
+                # —— 这与 ``vector_splat`` 的做法一致。
+                operand_name = op.operands[0] if op.operands else None
+                is_pointer = (
+                    operand_name is not None and operand_name in ctx.tensor_infos
                 )
+
+                if is_pointer:
+                    identity = ctx.target.reduction_identity(
+                        f"({operand_name}).dtype.element_ty", operator, "()"
+                    )
+                else:
+                    identity = ctx.target.reduction_identity(
+                        f"({operand}).dtype", operator, "()"
+                    )
             else:
                 identity = _reduction_identity(operator, result_type, ctx.target)
 
@@ -1365,13 +1486,26 @@ def _emit_value(name: str, ctx: _EmitContext) -> str:
         return expr
 
     if op.opcode == "scf.for":
+        _forget_peeled_loads(ctx)
         _emit_scf_for(local, op, ctx)
+        _forget_peeled_loads(ctx)
 
         return ctx.memo[name]
 
     if op.opcode == "scf.if":
-        if len(op.results) > 1 or _is_top_level_effect(op):
+        condition_type = ctx.value_types.get(op.operands[0])
+        scalar_branch = (
+            getattr(ctx.target, "language", "") == "python/triton"
+            and len(op.results) == 1
+            and not _is_top_level_effect(op)
+            and condition_type is not None
+            and not _value_type_axes(condition_type)
+        )
+
+        if len(op.results) > 1 or _is_top_level_effect(op) or scalar_branch:
+            _forget_peeled_loads(ctx)
             _emit_scf_if_results(op, ctx)
+            _forget_peeled_loads(ctx)
 
             return ctx.memo[name]
 
@@ -2787,7 +2921,7 @@ def _masked_load(
     load = (
         name
         if scalar_view
-        else ctx.target.load(name, source_index, mask=mask, other=other)
+        else _emit_load(name, source_index, mask, other, ctx)
     )
 
     if ctx.target.c_style_syntax and mask is not None:
@@ -2810,6 +2944,185 @@ def _masked_load(
     if scalar_view and mask is not None:
         return ctx.target.where(mask, load, ctx.target.literal(other))
     return load
+
+
+def _emit_load(
+    name: str,
+    source_index: str,
+    mask: str | None,
+    other: Any,
+    ctx: _EmitContext,
+) -> str:
+    """Emit one pointer load, peeling its mask when that is provably safe."""
+    mask = _reduce_mask(mask, ctx)
+    guard = _tail_peel_guard(mask, ctx)
+
+    if guard is not None:
+        peeled = _emit_tail_peeled_load(name, source_index, mask, guard, other, ctx)
+
+        if peeled is not None:
+            return peeled
+
+    return ctx.target.load(
+        name, source_index, mask=_hoist_repeated_groups(mask, ctx), other=other
+    )
+
+
+def _reduce_mask(mask: str | None, ctx: _EmitContext) -> str | None:
+    """Collapse a tiled mask to its minimal equivalent (see ``mask_reduce``)."""
+    symbol = ctx.linear_index_symbol
+
+    if mask is None or symbol is None or ctx.mask_expr is None:
+        return mask
+    return _minimal_mask(mask, index=symbol, base=ctx.mask_expr) or mask
+
+
+def _tail_peel_guard(mask: str | None, ctx: _EmitContext) -> str | None:
+    if mask is None or ctx.target.c_style_syntax or ctx.target.tir_value_semantics:
+        return None
+    return _peel.plan(mask, ctx=ctx)
+
+
+# Bytes the ``if``/``else`` scaffolding of one peel adds on top of the two
+# loads; charged against ``TailPeelingPolicy.max_extra_ratio``.
+_TAIL_PEEL_FRAME_BYTES = 24
+
+def _emit_tail_peeled_load(
+    name: str,
+    source_index: str,
+    mask: str,
+    guard: str,
+    other: Any,
+    ctx: _EmitContext,
+) -> str | None:
+    """Emit ``if guard: <free load> else: <masked load>`` and return its value.
+
+    Both branches load through the *same* pointer expression with the *same*
+    ``other`` value; only the mask differs, which is what makes the two paths
+    interchangeable for every tile the guard accepts.
+    """
+    full_tile = ctx.target.load(name, source_index, other=other)
+    tail_tile = ctx.target.load(name, source_index, mask=mask, other=other)
+    extra = len(full_tile) + _TAIL_PEEL_FRAME_BYTES
+
+    if extra > ctx.tail_peeling.max_extra_ratio * len(tail_tile):
+        return _peel.reject(
+            f"code growth {extra} > {ctx.tail_peeling.max_extra_ratio} * {len(tail_tile)}"
+        )
+
+    predicate = _tail_peel_predicate(guard, ctx)
+    cache_key = ("tail_peel", name, source_index, mask)
+
+    if ctx.materialized is not None and cache_key in ctx.materialized:
+        return ctx.materialized[cache_key]
+
+    local = _fresh_temp(ctx, "nt_peel")
+    scalar = ssa.Type(kind="scalar", dtype="bool")
+    suffix = ";" if ctx.target.c_style_syntax else ""
+    body = [
+        ctx.target.local_decl(scalar, local, full_tile) + suffix,
+        ctx.target.local_decl(scalar, local, tail_tile) + suffix,
+    ]
+
+    if ctx.target.c_style_syntax:
+        block = (
+            f"if ({predicate}) {{\n"
+            f"{_indent_block(body[0], '    ')}\n"
+            "} else {\n"
+            f"{_indent_block(body[1], '    ')}\n"
+            "}"
+        )
+    else:
+        block = (
+            f"if {predicate}:\n"
+            f"{_indent_block(body[0], '    ')}\n"
+            "else:\n"
+            f"{_indent_block(body[1], '    ')}"
+        )
+
+    ctx.lines.append(block)
+
+    if ctx.materialized is not None:
+        ctx.materialized[cache_key] = local
+    return local
+
+
+def _forget_peeled_loads(ctx: _EmitContext) -> None:
+    """Drop cached peel results before anything that may write memory.
+
+    Two textually identical loads only share a value while nothing writes in
+    between; every memory effect (and every nested region) clears the cache.
+    """
+    if ctx.materialized is None:
+        return
+
+    for key in [key for key in ctx.materialized if key[0] == "tail_peel"]:
+        del ctx.materialized[key]
+
+
+def _emit_tail_peeled_store(
+    tensor: str,
+    store_index: str,
+    value: str,
+    mask: str,
+    guard: str,
+    ctx: _EmitContext,
+) -> bool:
+    """Store through a mask-free path for complete tiles.
+
+    Writes are only dropped on the path the guard accepts, i.e. where the
+    predicate the emitter proved says every lane of the tile is in bounds.
+    """
+    full_tile = ctx.target.store(tensor, store_index, value)
+    tail_tile = ctx.target.store(tensor, store_index, value, mask=mask)
+    extra = len(full_tile) + _TAIL_PEEL_FRAME_BYTES
+
+    if extra > ctx.tail_peeling.max_extra_ratio * len(tail_tile):
+        _peel.reject(
+            f"store growth {extra} > {ctx.tail_peeling.max_extra_ratio} * {len(tail_tile)}"
+        )
+
+        return False
+
+    predicate = _tail_peel_predicate(guard, ctx)
+    suffix = ";" if ctx.target.c_style_syntax else ""
+    body = [full_tile + suffix, tail_tile + suffix]
+
+    if ctx.target.c_style_syntax:
+        block = (
+            f"if ({predicate}) {{\n"
+            f"{_indent_block(body[0], '    ')}\n"
+            "} else {\n"
+            f"{_indent_block(body[1], '    ')}\n"
+            "}"
+        )
+    else:
+        block = (
+            f"if {predicate}:\n"
+            f"{_indent_block(body[0], '    ')}\n"
+            "else:\n"
+            f"{_indent_block(body[1], '    ')}"
+        )
+
+    ctx.lines.append(block)
+    return True
+
+
+def _tail_peel_predicate(guard: str, ctx: _EmitContext) -> str:
+    """Materialise the guard once per rendered body; every peel shares it."""
+    key = ("tail_peel_guard", guard)
+
+    if ctx.materialized is not None and key in ctx.materialized:
+        return ctx.materialized[key]
+
+    local = _fresh_temp(ctx, "nt_full_tile")
+    ctx.lines.append(
+        ctx.target.local_decl(ssa.Type(kind="scalar", dtype="bool"), local, guard)
+    )
+
+    if ctx.materialized is not None:
+        ctx.materialized[key] = local
+    return local
 
 
 def _access_axes(
@@ -3854,6 +4167,62 @@ def _load_source_tensor(name: str, indices: tuple[str, ...], ctx: _EmitContext) 
     return _masked_load(name, source_index, mask, info, ctx)
 
 
+#: ``(x % T) + T * (x // T)`` 的恒等式折叠（T > 0，对截断/下取整两种语义都成立）。
+#:
+#: 平铺会把一维线性下标拆成 (行, 列) 再拼回线性下标，于是每个元素都要两次整数除/模。
+#: GPU 没有整数除法指令（~20-30 周期一次），这类冗余在 1 M 元素上直接吃掉带宽。
+#: 折叠后 ``x`` 就是原线性下标，语义不变、指令消失。``NINETOOTHED_INDEX_TELESCOPE=0`` 可关。
+_INDEX_TELESCOPE_ENABLED = os.environ.get("NINETOOTHED_INDEX_TELESCOPE", "1") != "0"
+
+_MOD_DIV_FORMS = (
+    # (x % T) + T * (x // T)
+    re.compile(
+        r"\(\s*(?P<base>[A-Za-z_][A-Za-z_0-9]*)\s*%\s*(?P<tile>\d+)\s*\)"
+        r"\s*\+\s*(?P<tile2>\d+)\s*\*\s*\(\s*(?P=base)\s*//\s*(?P<tile3>\d+)\s*\)"
+    ),
+    # T * (x // T) + (x % T)
+    re.compile(
+        r"(?P<tile>\d+)\s*\*\s*\(\s*(?P<base>[A-Za-z_][A-Za-z_0-9]*)\s*//\s*(?P<tile3>\d+)\s*\)"
+        r"\s*\+\s*\(\s*(?P=base)\s*%\s*(?P<tile2>\d+)\s*\)"
+    ),
+    # (x % T) + (x // T) * T
+    re.compile(
+        r"\(\s*(?P<base>[A-Za-z_][A-Za-z_0-9]*)\s*%\s*(?P<tile>\d+)\s*\)"
+        r"\s*\+\s*\(\s*(?P=base)\s*//\s*(?P<tile3>\d+)\s*\)\s*\*\s*(?P<tile2>\d+)"
+    ),
+)
+
+
+def _collapse_tile_index(expression: str) -> str:
+    """把 ``(x % T) + T * (x // T)`` 折叠成 ``x``；其它形式原样返回。
+
+    这是整数恒等式（T > 0，截断除与下取整除都成立），不是近似。
+    """
+
+    if not _INDEX_TELESCOPE_ENABLED:
+        return expression
+
+    def rebuild(match: "re.Match[str]") -> str:
+        tiles = {match.group("tile"), match.group("tile2"), match.group("tile3")}
+        tiles.discard(None)
+
+        if len(tiles) != 1:
+            return match.group(0)
+
+        return match.group("base")
+
+    previous = None
+    text = expression
+
+    while text != previous:
+        previous = text
+
+        for pattern in _MOD_DIV_FORMS:
+            text = pattern.sub(rebuild, text)
+
+    return text
+
+
 def _source_linear_index(info: _TensorInfo | None, indices: tuple[str, ...]) -> str:
     strides = _source_strides(info)
     terms = []
@@ -3863,7 +4232,86 @@ def _source_linear_index(info: _TensorInfo | None, indices: tuple[str, ...]) -> 
         terms.append(
             f"({index})" if _is_one_expr(stride) else f"({index}) * ({stride})"
         )
-    return " + ".join(terms) if terms else "0"
+
+    combined = " + ".join(terms) if terms else "0"
+
+    return _collapse_tile_index(combined)
+
+
+#: 恒真谓词消除的总开关（默认开；``NINETOOTHED_BOUND_ELISION=0`` 可关）。
+_BOUND_ELISION_ENABLED = os.environ.get("NINETOOTHED_BOUND_ELISION", "1") != "0"
+
+#: 渲染期快照（:func:`_render_body` 每次按开关置位）。
+_BOUND_ELISION_ACTIVE = False
+
+
+def _prune_provable_conjuncts(predicate: str) -> str:
+    """从 ``&`` 连接的谓词里删掉**恒真**的合取项。
+
+    前端的 access template 会把整套边界检查写进 ``mask`` 字符串，例如
+    ``(outer) < ceil(...) & (outer) >= 0 & (inner) < 256 & ...``。
+    其中 ``(outer) >= 0``、``(inner) < 256``、``(inner) >= 0`` 对所有迭代点都成立，
+    却会被原样写进五种后端的产物。
+
+    判定交给 IR 层的 :func:`ninetoothed.ir.kernel.provably_true`（sympy + 结构化规则），
+    只有能证明恒真才删，因此对所有后端都安全；若全部可删则返回 ``"True"``。
+    """
+    if not _BOUND_ELISION_ACTIVE:
+        return predicate
+
+    parts = _split_conjuncts(predicate)
+
+    if len(parts) < 2:
+        return predicate
+
+    # 便宜的前置过滤：只有"看起来含恒真项"的谓词才值得走证明。
+    # 这样 ``mask_reduce`` 已经化简过的 2 项掩码完全不受影响（零开销），
+    # 而它拒绝处理的多项谓词（tile 布局、归约边界）才有机会被瘦下来。
+    if not any(_looks_provable(part) for part in parts):
+        return predicate
+
+    kept = [part for part in parts if not _provably_true(part)]
+
+    if not kept:
+        return "True"
+    return " & ".join(kept)
+
+
+def _looks_provable(conjunct: str) -> bool:
+    """便宜地判断某个合取项"可能恒真"，用来跳过不必要的证明开销。
+
+    只要谓词里出现下面三类形状之一，就值得交给 IR 层判定：
+
+    * 与零比较：``... >= (0)`` / ``... >= 0``（非负性，恒真）；
+    * 取模上界：``... % N ... < N``（``Mod`` 结构规则）；
+    * 占位符比较：``value_k >= 0`` 之类（``value_`` 前缀按迭代域符号处理）。
+
+    纯运行期比较（如 ``(index) < (size_0)``）不含上述形状，直接跳过，避免 sympy 开销。
+    """
+    if ">= (0)" in conjunct or ">= 0" in conjunct:
+        return True
+
+    return "%" in conjunct and "<" in conjunct
+
+
+def _split_conjuncts(predicate: str) -> list[str]:
+    """按顶层 ``&`` 切分谓词（忽略括号内的 ``&``）。"""
+    parts: list[str] = []
+    depth = 0
+    start = 0
+
+    for position, character in enumerate(predicate):
+        if character == "(":
+            depth += 1
+        elif character == ")":
+            depth -= 1
+        elif character == "&" and depth == 0:
+            parts.append(predicate[start:position].strip())
+            start = position + 1
+
+    parts.append(predicate[start:].strip())
+
+    return [part for part in parts if part]
 
 
 def _source_bounds_mask(
@@ -3881,7 +4329,19 @@ def _source_bounds_mask(
 
     for dim, index in enumerate(indices):
         if dim < len(shape):
-            checks.extend((f"({index}) >= 0", f"({index}) < ({shape[dim]})"))
+            for check in (f"({index}) >= 0", f"({index}) < ({shape[dim]})"):
+                # 恒真项直接不发：``(index) >= 0``、``(index % 256) < 256`` 之类
+                # 由 IR 层的整数事实证明（见 ``ir.kernel.provably_true``），
+                # 因此五种后端都受益，而不是只在某一种后端的产物里做文本改写。
+                # 只在开关打开、且该比较"看起来可证"时才付证明开销。
+                if (
+                    _BOUND_ELISION_ACTIVE
+                    and _looks_provable(check)
+                    and _provably_true(check)
+                ):
+                    continue
+
+                checks.append(check)
 
     if not checks:
         return None
@@ -4189,8 +4649,20 @@ def _mask_from_template_offsets(
         )
         offset_expr = _materialize_index_expr(offset_expr, ctx, threshold=48)
         dim_expr = _replace_symbols(dim, replacements)
-        checks.append(f"(({offset_expr}) >= 0)")
-        checks.append(f"(({dim_expr}) > ({offset_expr}))")
+
+        for check in (
+            f"(({offset_expr}) >= 0)",
+            f"(({dim_expr}) > ({offset_expr}))",
+        ):
+            # 同 ``_source_bounds_mask``：能证明恒真、且值得证明的项才不发。
+            if (
+                _BOUND_ELISION_ACTIVE
+                and _looks_provable(check)
+                and _provably_true(check)
+            ):
+                continue
+
+            checks.append(check)
 
     if not checks:
         return None
@@ -4249,6 +4721,16 @@ def _combined_mask(
     extract_indices: tuple[str, ...] = (),
     value_coords: tuple[str, ...] = (),
 ) -> str | None:
+    # 测量开关（默认关）：强制不生成掩码，用来量"如果形状整除、掩码可以整体去掉"
+    # 时生成代码能小多少。**它不是可上线特性**：只有在
+    # ``N % BLOCK_SIZE == 0`` 且 ``BLOCK_SIZE % BLOCK == 0`` 时这样做才是安全的，
+    # 而这个条件要到运行期才知道，所以真正的实现需要"双变体 + 派发"。
+    # 分析见 ``ninetoothed-1-2/analyze_mask_elision.py``。
+    #
+    # 只对**线性 tile 布局**生效：归约路径的掩码条件不同，未做证明，一律不抑制。
+    if _NO_MASK and ctx is not None and getattr(ctx, "linear_index_symbol", None):
+        return None
+
     masks = []
 
     if base:
@@ -4300,7 +4782,11 @@ def _combined_mask(
             )
 
             if template_mask and template_mask != "True":
-                masks.append(_target_index_expr(target, template_mask))
+                masks.append(
+                    _target_index_expr(
+                        target, _prune_provable_conjuncts(template_mask)
+                    )
+                )
 
     if (
         template is None
@@ -4353,7 +4839,74 @@ def _coords_from_linear(
 def _target_index_expr(target: _Target, expr: str) -> str:
     rewritten = _rewrite_index_math(expr, c_style=target.c_style_syntax)
 
-    return rewritten
+    if target.c_style_syntax:
+        # C 风格后端此前**完全不做化简**（只有非 C 风格才走 ``_simplify_expr``），
+        # 于是 ``size - 255 - 1 + 256 - 1`` 这种"补齐再减一"的写法原样留在产物里。
+        return peephole_c_arithmetic(rewritten)
+
+    return _simplify_expr(rewritten)
+
+
+#: ``- A - 1 + (A + 1) - 1`` 等价于 ``- 1``（整除上取整展开时留下的补齐项）。
+#: 只匹配**两个整数常量恰好相差 1** 的字面形状，因此对任何表达式都成立。
+_CEIL_PADDING = re.compile(r"-\s*(\d+)\s*-\s*1\s*\+\s*(\d+)\s*-\s*1")
+
+#: 同一形状但**分块常量是符号**：``S - (B - 1) - 1 + B - 1`` 恒等于 ``S - 1``。
+#:
+#: 真实语料里 ``B`` 是 ``ninetoothed_meta_prefix_ninetoothed_BLOCK_SIZE_1`` 这类符号，
+#: 于是上面那条只认整数字面量的规则从不命中，``(S - (B-1) - 1 + B - 1) / B + 1``
+#: 原样进入**每一个**谓词和掩码，每处白付 4 条整数指令。反向引用锁死"两处必须
+#: 是同一个符号"，因此对任意整数 S、B 都是精确恒等。
+_CEIL_PADDING_SYMBOLIC = re.compile(
+    r"-\s*\(\s*(?P<ceil_base>[A-Za-z_]\w*)\s*-\s*1\s*\)\s*-\s*1"
+    r"\s*\+\s*(?P=ceil_base)\s*-\s*1"
+)
+
+#: 相邻的 ±1 步进：``X + 1 - 1`` / ``X - 1 + 1`` / ``X - 1 - 1`` / ``X + 1 + 1``。
+#: 只匹配「单个操作数 + 两个整数字面量步进」，且后面不能紧跟优先级更高的运算符，
+#: 保证折叠是逐位精确的整数恒等变换（浮点表达式不会命中）。
+_UNIT_STEPS = re.compile(
+    r"(?P<base>\([^()]*\)|[A-Za-z_]\w*)"
+    r"(?:\s*(?P<first>[-+])\s*1)(?:\s*(?P<second>[-+])\s*1)"
+    r"(?![\d.])(?!\s*[*/%])"
+)
+
+
+def _fold_unit_steps(match: "re.Match[str]") -> str:
+    base = match.group("base")
+    first, second = match.group("first"), match.group("second")
+
+    if first != second:
+        # +1 后 -1（或 -1 后 +1）：整体抵消。
+        return base
+
+    return f"{base} {'-' if first == '-' else '+'} 2"
+
+
+def peephole_c_arithmetic(expr: str) -> str:
+    """C 风格表达式的定点算术重写（只做可证明等价的形状匹配）。
+
+    公开钩子：后端（``cuda`` / ``ascendc`` / ``bangc``）用它收口整份产物里的
+    "补齐再减一"写法；按发射器边界约定，后端只能调用共享层的公开函数。
+    """
+
+    def replace(match: "re.Match[str]") -> str:
+        low, high = int(match.group(1)), int(match.group(2))
+
+        if high == low + 1:
+            return "- 1"
+
+        return match.group(0)
+
+    previous = None
+
+    while previous != expr:
+        previous = expr
+        expr = _CEIL_PADDING.sub(replace, expr)
+        expr = _CEIL_PADDING_SYMBOLIC.sub("- 1", expr)
+        expr = _UNIT_STEPS.sub(_fold_unit_steps, expr)
+
+    return expr
 
 
 def _materialize_index_expr(
@@ -4378,6 +4931,196 @@ def _materialize_index_expr(
     if ctx.materialized is not None:
         ctx.materialized[cache_key] = local
     return local
+
+
+
+def _hoist_repeated_group(
+    expr: str | None, ctx: _EmitContext, *, minimum: int | None = None
+) -> str | None:
+    """Hoist the longest repeated parenthesised sub-expression into a local.
+
+    Only Python-syntax targets qualify (``local_decl`` there is a plain
+    assignment).  Exactly one group is hoisted, on purpose: replacing several
+    nested groups from a single mask risks offset mistakes for no extra gain.
+    """
+    policy = ctx.cse_hoist
+
+    if not policy.enabled or expr is None or ctx.target.c_style_syntax:
+        return expr
+
+    threshold = policy.min_repeated_bytes if minimum is None else minimum
+
+    if len(expr) < threshold * 2:
+        return expr
+
+    stack: list[int] = []
+    positions: dict[str, list[int]] = {}
+
+    for index, char in enumerate(expr):
+        if char == "(":
+            stack.append(index)
+        elif char == ")" and stack:
+            start = stack.pop()
+            snippet = expr[start : index + 1]
+
+            if len(snippet) >= threshold:
+                positions.setdefault(snippet, []).append(start)
+
+    repeated = [
+        (snippet, starts) for snippet, starts in positions.items() if len(starts) > 1
+    ]
+
+    if not repeated:
+        return expr
+
+    snippet, starts = max(repeated, key=lambda item: len(item[0]) * (len(item[1]) - 1))
+    local = _fresh_temp(ctx, "nt_rep")
+    ctx.lines.append(
+        ctx.target.local_decl(
+            ssa.Type(kind="scalar", dtype="int32"), local, snippet
+        )
+    )
+
+    return expr.replace(snippet, local)
+
+
+#: 一条掩码里最多提升多少个不同的重复子表达式。0 → 保持旧行为（只提最贵的那个）。
+_CSE_MAX_GROUPS = int(os.environ.get("NINETOOTHED_CSE_GROUPS", "4"))
+
+#: 含这些调用的片段不提升：重复求值会改变访存次数或屏障语义。
+_CSE_UNSAFE = ("tl.load(", "tl.store(", "tl.atomic", "tl.debug_barrier", "tl.inline_asm")
+
+
+def _hoist_repeated_groups(
+    expr: str | None, ctx: _EmitContext, *, minimum: int | None = None
+) -> str | None:
+    """把一条表达式里**多个**重复子表达式依次提升成局部变量。
+
+    真实语料的掩码里，同一个"补齐再除"往往在十几个项里各出现一次（最极端的一条
+    掩码有 162 处整数除模）；只提最贵的那一个仍然留下大量重复。这里反复挑当前
+    最贵的那个，直到没有够长的重复项。
+    """
+    if expr is None or _CSE_MAX_GROUPS <= 0:
+        return expr
+
+    seen: set[str] = set()
+
+    for _ in range(_CSE_MAX_GROUPS):
+        if any(marker in expr for marker in _CSE_UNSAFE):
+            # 表达式里出现访存调用时整体放弃后续提升，保持逐次求值语义。
+            break
+
+        updated = _hoist_repeated_group(expr, ctx, minimum=minimum)
+
+        if updated is None or updated == expr or updated in seen:
+            break
+
+        seen.add(updated)
+        expr = updated
+
+    return expr
+
+_PRED_DEFINITION = re.compile(
+    r"^(?P<indent>[ \t]*)bool (?P<name>nt_pred_\d+) = (?P<rhs>.+);[ \t]*$"
+)
+_GUARDED_LOAD = re.compile(
+    r"\(\((nt_pred_\d+)\) \? \((nt_scalar_load\(.*?\))\) : \(([^()]*)\)\)"
+)
+
+
+def _dedupe_scalar_text(body: str) -> str:
+    """把 C 系标量产物里"同一谓词 + 同一标量读"的逐字重复合并成一次。
+
+    只做**逐字相同**的合并，不改变任何语义：
+
+    1. 相同的 ``bool nt_pred_N = <同一表达式>`` 只保留第一个，后面同式的名字改指第一个
+       （谓词本身是纯整数比较，重复求值没有意义）；
+    2. 相同的 ``((pred) ? (nt_scalar_load(...)) : (zero))`` 提升成一个 ``auto`` 临时量
+       ——掩码原样保留，所以越界保护不变，只是把重复的标量 DMA 从 N 次降到 1 次。
+
+    安全边界（都只为不跨作用域）：只合并**同一缩进**、且中间没有 ``for``/``{``/``}``
+    这类结构行的重复项——也就是同一循环体内的重复语句。仅在文本里出现
+    ``nt_scalar_load(`` 时生效（AscendC / BangC 标量路径）；triton 等 Python 语法后端不受影响。
+    """
+    if "nt_scalar_load(" not in body:
+        return body
+
+    canonical: dict[str, tuple[str, str]] = {}
+    rename: dict[str, str] = {}
+    kept: list[str] = []
+
+    for line in body.split("\n"):
+        match = _PRED_DEFINITION.match(line)
+
+        if match is not None:
+            indent, name, rhs = match.group("indent"), match.group("name"), match.group("rhs")
+            first = canonical.get(rhs)
+
+            if first is not None and first[1] == indent:
+                rename[name] = first[0]
+                continue
+
+            canonical.setdefault(rhs, (name, indent))
+
+        kept.append(line)
+
+    if rename:
+        names = "|".join(
+            sorted((re.escape(name) for name in rename), key=len, reverse=True)
+        )
+        pattern = re.compile(rf"\b({names})\b")
+        kept = [pattern.sub(lambda match: rename[match.group(1)], line) for line in kept]
+
+    lines = kept
+    structural = re.compile(r"^\s*(for\s*\(|\}\s*$)|\{\s*$")
+    temp_index = 0
+
+    for _ in range(16):
+        positions: dict[str, list[int]] = {}
+
+        for index, line in enumerate(lines):
+            for match in _GUARDED_LOAD.finditer(line):
+                positions.setdefault(match.group(0), []).append(index)
+
+        chosen: tuple[str, int, str] | None = None
+
+        for snippet in sorted(
+            (item for item, where in positions.items() if len(where) > 1),
+            key=len,
+            reverse=True,
+        ):
+            where = positions[snippet]
+            indents = {re.match(r"[ \t]*", lines[i]).group(0) for i in where}
+
+            if len(indents) != 1:
+                continue
+
+            first, last = where[0], where[-1]
+
+            if any(
+                structural.search(lines[i])
+                for i in range(first, last + 1)
+                if snippet not in lines[i]
+            ):
+                continue
+
+            chosen = (snippet, first, indents.pop())
+            break
+
+        if chosen is None:
+            break
+
+        snippet, first, indent = chosen
+        temp_index += 1
+        temp = f"nt_ld_{temp_index}"
+
+        if re.search(rf"\b{temp}\b", "\n".join(lines)):
+            break
+
+        lines = [line.replace(snippet, temp) for line in lines]
+        lines.insert(first, f"{indent}auto {temp} = {snippet};")
+
+    return "\n".join(lines)
 
 
 def _materialize_bool_expr(

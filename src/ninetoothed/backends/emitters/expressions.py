@@ -1,5 +1,7 @@
 """Pure expression helpers shared by backend emitters."""
 
+import ast
+import os
 import re
 from collections.abc import Mapping
 
@@ -247,3 +249,157 @@ def c_integer_expr(expr: str) -> str:
         previous = current
         current = pattern.sub(r"((\1)/(\2))", current)
     return current
+
+
+#: 平铺下标折叠：把 ``(x % T) + T * (x // T)`` 换回 ``x``（T > 0，数学恒等）。
+#:
+#: 平铺会把一维线性下标拆成 (行, 列) 再拼回去，于是**每个元素**都要两次整数除/模；
+#: GPU 没有整数除法指令（一次约 20-30 周期），1 M 元素的点式算子会因此掉出带宽上限。
+#:
+#: 实现要点：
+#: 1. 用 AST 匹配，不用正则——括号在 AST 里已经消掉，加法左结合也能摊平；
+#: 2. ``col_offset`` 是 **UTF-8 字节偏移**且**不含外层括号**，所以按字节切片，
+#:    再把跨度向外扩到配对的 ``(``/``)``，保证替换后不残留半截括号；
+#: 3. 按偏移从后往前替换，不改变任何优先级。
+#: ``NINETOOTHED_FLAT_INDEX_COLLAPSE=0`` 可关。
+_FLAT_INDEX_COLLAPSE = os.environ.get("NINETOOTHED_FLAT_INDEX_COLLAPSE", "1") != "0"
+
+
+def _flatten_add(node: "ast.AST") -> list["ast.AST"]:
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _flatten_add(node.left) + _flatten_add(node.right)
+
+    return [node]
+
+
+def _module_term(node: "ast.AST") -> tuple[str, int] | None:
+    """``x % T`` → ``("x", T)``。"""
+
+    if not (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod)):
+        return None
+
+    if not (isinstance(node.left, ast.Name) and isinstance(node.right, ast.Constant)):
+        return None
+
+    tile = node.right.value
+
+    if not isinstance(tile, int) or isinstance(tile, bool) or tile <= 0:
+        return None
+
+    return node.left.id, tile
+
+
+def _product_term(node: "ast.AST") -> tuple[str, int] | None:
+    """``T * (x // T)`` 或 ``(x // T) * T`` → ``("x", T)``。"""
+
+    if not (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult)):
+        return None
+
+    for factor, divisor in ((node.left, node.right), (node.right, node.left)):
+        if not (isinstance(divisor, ast.BinOp) and isinstance(divisor.op, ast.FloorDiv)):
+            continue
+
+        if not (isinstance(divisor.left, ast.Name) and isinstance(divisor.right, ast.Constant)):
+            continue
+
+        if not isinstance(factor, ast.Constant):
+            continue
+
+        tile = divisor.right.value
+
+        if not isinstance(tile, int) or isinstance(tile, bool) or tile <= 0:
+            continue
+
+        if factor.value == tile:
+            return divisor.left.id, tile
+
+    return None
+
+
+def _node_offsets(node: "ast.AST", line_offsets: list[int]) -> tuple[int, int] | None:
+    if node.end_lineno is None or node.end_col_offset is None:
+        return None
+
+    return (
+        line_offsets[node.lineno - 1] + node.col_offset,
+        line_offsets[node.end_lineno - 1] + node.end_col_offset,
+    )
+
+
+def collapse_flat_index(source: str) -> str:
+    """对整份生成的源码做一次平铺下标折叠；无法解析时原样返回。"""
+
+    if not _FLAT_INDEX_COLLAPSE or "//" not in source:
+        return source
+
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return source
+
+    raw = source.encode("utf-8")
+    line_offsets = [0]
+    accumulated = 0
+
+    for line in raw.split(b"\n"):
+        accumulated += len(line) + 1
+        line_offsets.append(accumulated)
+
+    spans: list[tuple[int, int, str]] = []
+
+    for node in ast.walk(tree):
+        terms = _flatten_add(node)
+
+        if len(terms) < 2:
+            continue
+
+        for index in range(len(terms) - 1):
+            left, right = terms[index], terms[index + 1]
+
+            for module_hit, product_hit in (
+                (_module_term(left), _product_term(right)),
+                (_product_term(left), _module_term(right)),
+            ):
+                if module_hit is None or product_hit is None or module_hit != product_hit:
+                    continue
+
+                start = _node_offsets(left, line_offsets)
+                end = _node_offsets(right, line_offsets)
+
+                if start is None or end is None:
+                    continue
+
+                begin, finish = start[0], end[1]
+
+                # AST 的列偏移不含外层括号，且可能落在括号内侧——
+                # 用括号收支把跨度补平：多一个 `)` 就往左吃一个 `(`，反之往右吃 `)`。
+                balance = raw[begin:finish].count(b"(") - raw[begin:finish].count(b")")
+
+                while balance < 0 and begin > 0:
+                    begin -= 1
+                    balance += 1 if raw[begin : begin + 1] == b"(" else -1
+
+                while balance > 0 and finish < len(raw):
+                    balance += 1 if raw[finish : finish + 1] == b"(" else -1
+                    finish += 1
+
+                spans.append((begin, finish, module_hit[0]))
+                break
+
+
+    if not spans:
+        return source
+
+    spans.sort()
+    kept: list[tuple[int, int, str]] = []
+
+    for span in spans:
+        if kept and span[0] < kept[-1][1]:
+            continue
+
+        kept.append(span)
+
+    for begin, finish, name in reversed(kept):
+        raw = raw[:begin] + name.encode("utf-8") + raw[finish:]
+
+    return raw.decode("utf-8")

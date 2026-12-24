@@ -1,0 +1,99 @@
+{
+ "tag": "fc",
+ "form": "fused_contraction",
+ "switch": "MATMUL",
+ "seed": "fused-gate-2026-12-20",
+ "eligible_ops": 43,
+ "groups": {
+  "addmm": 3,
+  "bmm": 4,
+  "fused_addmm_bias": 12,
+  "fused_gemm_bias": 14,
+  "gemm_bias": 4,
+  "mm": 6
+ },
+ "quota": {
+  "addmm": 1,
+  "bmm": 1,
+  "fused_addmm_bias": 3,
+  "fused_gemm_bias": 4,
+  "gemm_bias": 1,
+  "mm": 2
+ },
+ "ops": [
+  {
+   "op": "addmm_softshrink",
+   "family": "addmm"
+  },
+  {
+   "op": "bmm_square",
+   "family": "bmm"
+  },
+  {
+   "op": "fused_addmm_bias_cube",
+   "family": "fused_addmm_bias"
+  },
+  {
+   "op": "fused_addmm_bias_hardsigmoid",
+   "family": "fused_addmm_bias"
+  },
+  {
+   "op": "fused_addmm_bias_sigmoid",
+   "family": "fused_addmm_bias"
+  },
+  {
+   "op": "fused_gemm_bias_clamp",
+   "family": "fused_gemm_bias"
+  },
+  {
+   "op": "fused_gemm_bias_hardswish",
+   "family": "fused_gemm_bias"
+  },
+  {
+   "op": "fused_gemm_bias_logsigmoid",
+   "family": "fused_gemm_bias"
+  },
+  {
+   "op": "fused_gemm_bias_silu",
+   "family": "fused_gemm_bias"
+  },
+  {
+   "op": "gemm_bias_cube",
+   "family": "gemm_bias"
+  },
+  {
+   "op": "mm_leaky_relu",
+   "family": "mm"
+  },
+  {
+   "op": "mm_softplus",
+   "family": "mm"
+  }
+ ],
+ "cells": [
+  "addmm_softshrink@S",
+  "addmm_softshrink@M",
+  "bmm_square@S",
+  "bmm_square@M",
+  "fused_addmm_bias_cube@S",
+  "fused_addmm_bias_cube@M",
+  "fused_addmm_bias_hardsigmoid@S",
+  "fused_addmm_bias_hardsigmoid@M",
+  "fused_addmm_bias_sigmoid@S",
+  "fused_addmm_bias_sigmoid@M",
+  "fused_gemm_bias_clamp@S",
+  "fused_gemm_bias_clamp@M",
+  "fused_gemm_bias_hardswish@S",
+  "fused_gemm_bias_hardswish@M",
+  "fused_gemm_bias_logsigmoid@S",
+  "fused_gemm_bias_logsigmoid@M",
+  "fused_gemm_bias_silu@S",
+  "fused_gemm_bias_silu@M",
+  "gemm_bias_cube@S",
+  "gemm_bias_cube@M",
+  "mm_leaky_relu@S",
+  "mm_leaky_relu@M",
+  "mm_softplus@S",
+  "mm_softplus@M"
+ ]
+}
