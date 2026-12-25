@@ -615,6 +615,17 @@ def create_default_platform_registry() -> PlatformRegistry:
             backend_unsupported_capabilities={
                 Target.TRITON.value: frozenset({"reduction.min"})
             },
+            # 摩尔线程当前的 MUSA Triton 编译器在**编译部分自动调参候选**时会段错误
+            # （实测：jit.run -> triton/compiler/compiler.py:compile 处 SIGSEGV，内核本身
+            # 用默认单一配置编译/执行完全正确）。因此在该平台上把候选数钳到 1：
+            # 只编译默认配置，既躲开编译器崩溃，又不改变任何算子的语义。
+            constraints={
+                "compiler_options": {
+                    "triton": {
+                        "max_num_configs": 1,
+                    }
+                }
+            },
         ),
         PlatformProfile(
             name="hygon-bw1000",
