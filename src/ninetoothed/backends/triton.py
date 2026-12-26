@@ -5,6 +5,7 @@ by operator family before emitting code; it delegates to the unified SSA
 emitter, whose dispatch unit is a single SSA operation.
 """
 
+import os
 from typing import TYPE_CHECKING, Any, Mapping
 
 from ninetoothed.backends.core import (
@@ -24,6 +25,41 @@ from ninetoothed.ir import Kernel
 
 if TYPE_CHECKING:
     from ninetoothed.compiler.passes import Registry
+
+
+TINY_TILE_MAX_ELEMENTS = int(os.environ.get("NINETOOTHED_TINY_TILE_MAX_ELEMENTS", "64"))
+TINY_TILE_WARPS = int(os.environ.get("NINETOOTHED_TINY_TILE_WARPS", "1"))
+
+
+def _static_int(value: Any) -> int | None:
+    """Return an int only when the value is a statically known positive integer."""
+    if value is None or isinstance(value, bool):
+        return None
+
+    if isinstance(value, int):
+        return value if value > 0 else None
+
+    text = str(value).strip()
+
+    return int(text) if text.isdigit() else None
+
+
+def _tiny_row_warps(extent: Any) -> int | None:
+    """Warp count for row-vector reductions whose whole program covers a tiny row.
+
+    For `schedule["reduction"]["extent"]` <= TINY_TILE_MAX_ELEMENTS the per-program
+    tile is a single narrow row, while the Triton default block is num_warps=4
+    (128 threads) and `max_num_configs=1` truncates the `(4, 8, 1)` candidate list to
+    4 - so the single-warp variant this backend already proposes is never selected.
+    Returns the warp count to pin, or None when the extent is not statically known,
+    in which case the caller keeps the original behaviour unchanged.
+    """
+    elements = _static_int(extent)
+
+    if elements is None or elements > TINY_TILE_MAX_ELEMENTS:
+        return None
+
+    return max(1, TINY_TILE_WARPS)
 
 
 class TritonBackend(Backend):
@@ -159,6 +195,11 @@ class TritonOptimizeSchedule(OptimizeSchedule):
             reduction = schedule.get("reduction", {})
 
             if reduction.get("mode") == "row-vector":
+                tiny_warps = _tiny_row_warps(reduction.get("extent"))
+
+                if tiny_warps is not None:
+                    return {"schedule": {"num_warps": tiny_warps, "num_stages": 1}}
+
                 return {"schedule": {"num_warps": (4, 8, 1), "num_stages": 1}}
             return {"schedule": {"num_warps": 4}}
         return {"schedule": {"num_warps": 4}}
